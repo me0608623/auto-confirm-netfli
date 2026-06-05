@@ -1,0 +1,11 @@
+# 依賴與執行產物
+node_modules/
+logs/
+
+# 機密（絕不進 git）：憑證、應用程式密碼、Netflix 登入 session
+.env
+data/
+
+# 打包檔與截圖
+*.zip
+*.png

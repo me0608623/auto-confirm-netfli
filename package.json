@@ -1,0 +1,27 @@
+{
+  "name": "gmail-netflix-household",
+  "version": "1.0.0",
+  "description": "Gmail users.watch + Pub/Sub push 事件觸發，解析 Netflix Household 更新信並以 Playwright 確認（無 polling、無 XPath、無座標點擊）",
+  "main": "src/server.js",
+  "scripts": {
+    "imap": "node --use-system-ca src/imap-watch.js",
+    "netflix-login": "node --use-system-ca src/netflix-login.js",
+    "start": "node src/server.js",
+    "watch": "node src/watch.js",
+    "watch:stop": "node src/watch.js --stop",
+    "auth": "node src/auth.js",
+    "test": "node test/smoke.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "googleapis": "^140.0.0",
+    "imapflow": "^1.0.164",
+    "mailparser": "^3.7.1",
+    "playwright": "^1.45.0"
+  }
+}
