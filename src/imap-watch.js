@@ -126,23 +126,69 @@ async function processMessage(dedupKey, source) {
 }
 
 // ---------------------------------------------------------------------------
-// 抓取新到的信（序號 prevCount+1 起），以 uidValidity:uid 去重
+// 以 UID 高水位掃描：處理「lastUid 之後」的所有新信，以 uidValidity:uid 去重。
+// 不論是 'exists' 事件或重連後補掃，都呼叫這支 → 重連期間到達的信不會漏接。
+// 同一時間只允許一次掃描，避免事件與補掃互相重入。
 // ---------------------------------------------------------------------------
-async function handleNewMail(client, fromSeq) {
-  const uidValidity = String(client.mailbox.uidValidity);
-  const state = loadState();
-  const processed = new Set(state.processedMessageIds || []);
+let scanning = false;
 
-  for await (const msg of client.fetch(`${fromSeq}:*`, { uid: true, source: true })) {
-    const dedupKey = `imap:${uidValidity}:${msg.uid}`;
-    if (processed.has(dedupKey)) continue;
+async function scanNewMail(client, reason) {
+  if (scanning) return; // 已有掃描進行中
+  scanning = true;
+  try {
+    const uidValidity = String(client.mailbox.uidValidity);
+    let state = loadState();
 
-    processed.add(dedupKey);
-    state.processedMessageIds.push(dedupKey);
-    saveState(state);
+    // uidValidity 改變（信箱重建）→ 重設高水位
+    if (state.uidValidity && state.uidValidity !== uidValidity) {
+      console.warn('[imap] uidValidity 改變，重設 UID 高水位');
+      state.lastUid = 0;
+      state.uidValidity = uidValidity;
+      saveState(state);
+    }
 
-    const source = msg.source;
-    enqueue(() => processMessage(dedupKey, source));
+    const sinceUid = Number(state.lastUid || 0);
+    // 首次（無高水位）→ 以目前最大 UID 當基準，不回頭處理舊信
+    if (!sinceUid) {
+      const baseline = Math.max(0, Number(client.mailbox.uidNext || 1) - 1);
+      state.uidValidity = uidValidity;
+      state.lastUid = baseline;
+      saveState(state);
+      console.log(`[imap] 建立 UID 基準=${baseline}（不處理既有舊信）`);
+      return;
+    }
+
+    const processed = new Set(state.processedMessageIds || []);
+    let maxUid = sinceUid;
+    let found = 0;
+
+    // UID 範圍掃描（第 3 參數 {uid:true} 表示範圍以 UID 解讀）
+    for await (const msg of client.fetch(`${sinceUid + 1}:*`, { uid: true, source: true }, { uid: true })) {
+      if (msg.uid > maxUid) maxUid = msg.uid;
+      const dedupKey = `imap:${uidValidity}:${msg.uid}`;
+      if (processed.has(dedupKey)) continue; // N:* 會重撈最後一封，靠去重略過
+
+      processed.add(dedupKey);
+      const s = loadState();
+      s.processedMessageIds.push(dedupKey);
+      s.uidValidity = uidValidity;
+      s.lastUid = Math.max(Number(s.lastUid || 0), msg.uid);
+      saveState(s);
+
+      found++;
+      const source = msg.source;
+      enqueue(() => processMessage(dedupKey, source));
+    }
+
+    // 更新高水位（即使沒有新信也記錄目前最大）
+    const s2 = loadState();
+    s2.uidValidity = uidValidity;
+    s2.lastUid = Math.max(Number(s2.lastUid || 0), maxUid);
+    saveState(s2);
+
+    if (found > 0) console.log(`[imap] ${reason}：補處理 ${found} 封新信（UID > ${sinceUid}）`);
+  } finally {
+    scanning = false;
   }
 }
 
@@ -164,12 +210,17 @@ async function runOnce() {
   const lock = await client.getMailboxLock('INBOX');
   try {
     console.log(`[imap] 已連線 ${IMAP_HOST} (${IMAP_USER})，INBOX 現有 ${client.mailbox.exists} 封`);
+
+    // 連線/重連後先補掃：處理斷線期間到達、不會再觸發 'exists' 的新信
+    await scanNewMail(client, '連線後補掃').catch((err) =>
+      console.error('[imap] 補掃失敗:', err.message)
+    );
+
     console.log('[imap] IDLE 監聽中，等待新信件...（Ctrl+C 結束）');
 
     client.on('exists', (data) => {
-      const fromSeq = (data.prevCount || 0) + 1;
       console.log(`[imap] 收到新信事件: ${data.prevCount} -> ${data.count}`);
-      handleNewMail(client, fromSeq).catch((err) =>
+      scanNewMail(client, 'exists 事件').catch((err) =>
         console.error('[imap] 抓取新信失敗:', err.message)
       );
     });
