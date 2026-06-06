@@ -156,6 +156,26 @@ node --use-system-ca test\verify-login.js  # 驗證 Netflix 登入狀態是否�
 
 - **防毒攔截 TLS（如 Kaspersky）**：會以自簽憑證（CN=invalid2.invalid）攔截 Node 對外 TLS，造成 `self-signed certificate in certificate chain`。
   解法：Node 連線一律加 **`--use-system-ca`**（讓 Node 改用 Windows 憑證庫）。**所有 npm scripts 與 start-bot.bat 已內建此旗標**。新機若沒有這類防毒，加著也無害。
+
+- **Kaspersky 掃描長連線 → IMAP 反覆 `Socket timeout`、IDLE 變慢**：Kaspersky 的「加密連線掃描」會代理/攔截長時間的 IMAP IDLE 連線，造成連線反覆斷線（log 出現 `連線錯誤: Socket timeout`）、IDLE 推送延遲。程式已能自動重連＋補掃不漏信（最慢約 20s），但**要讓觸發每次都快（~5s），需在 Kaspersky 排除掃描**。三種做法擇一（建議用「信任應用程式」最精準）：
+
+  **做法 A（推薦）：把 node.exe 設為信任應用程式，不掃描其網路流量**
+  1. 開 Kaspersky 主畫面 → 左下 **設定（齒輪 ⚙）**
+  2. **安全性設定 → 排除項目與信任的應用程式**（Exclusions and trusted applications）
+  3. 「**指定信任的應用程式**」→ **新增** → 選 `C:\Program Files\nodejs\node.exe`
+  4. 勾選 **不掃描網路流量**（或「不掃描加密的網路流量」）→ 儲存
+
+  **做法 B：把 Gmail 伺服器加入加密連線掃描的排除/信任網址**
+  1. 設定（⚙）→ **安全性設定 → 網路設定**（Network settings）
+  2. 找到「**掃描加密連線**」→ **管理排除項目 / 信任的網址**（Manage exclusions / Trusted addresses）
+  3. 新增：`imap.gmail.com`、`smtp.gmail.com`（或 `*.gmail.com`）→ 儲存
+
+  **做法 C（最快驗證是不是 Kaspersky 害的）：暫時關閉加密連線掃描**
+  1. 設定（⚙）→ 網路設定 → 「掃描加密連線」→ 選 **不掃描加密連線**
+  2. 重啟 watcher，觀察 `logs\bot.log` 是否不再出現 `Socket timeout`；確認後改用 A 或 B 永久排除，再把掃描開回來。
+
+  > 改完設定後**重啟 watcher**（結束 `node.exe`，由捷徑或 `npm run imap` 重啟）。
+  > 新電腦若也裝 Kaspersky，會遇到完全一樣的問題，照上面做即可。
 - **Node 版本**：需要支援 `--use-system-ca` 的版本（Node 20.6+ / 22 / 24 皆可）。
 - **Playwright 瀏覽器**：務必跑過 `npx playwright install chromium`，否則開頁會失敗。
 - **應用程式密碼**：需在 Gmail 帳號開「兩步驟驗證」後於 <https://myaccount.google.com/apppasswords> 產生；**非** Gmail 登入密碼。
