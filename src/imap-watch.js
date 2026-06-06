@@ -31,6 +31,8 @@ const { sendMail } = require('./mailer');
 
 const IMAP_HOST = process.env.IMAP_HOST || 'imap.gmail.com';
 const IMAP_PORT = Number(process.env.IMAP_PORT || 993);
+// 定時補掃間隔（毫秒）；IDLE 仍為主要即時觸發，此為推送延遲時的後盾。0 = 關閉
+const BACKSTOP_MS = Number(process.env.BACKSTOP_MS || 20000);
 const IMAP_USER = process.env.IMAP_USER;
 // 應用程式密碼可能帶空格，去除後使用
 const IMAP_PASS = (process.env.IMAP_APP_PASSWORD || '').replace(/\s+/g, '');
@@ -162,11 +164,13 @@ async function scanNewMail(client, reason) {
     let maxUid = sinceUid;
     let found = 0;
 
-    // UID 範圍掃描（第 3 參數 {uid:true} 表示範圍以 UID 解讀）
-    for await (const msg of client.fetch(`${sinceUid + 1}:*`, { uid: true, source: true }, { uid: true })) {
+    // 先用 envelope（便宜）掃 UID 範圍，找出真正的新信，再針對新信抓 source。
+    // 第 3 參數 {uid:true} 表示範圍以 UID 解讀；`N:*` 會重撈最後一封，靠下方條件略過。
+    for await (const msg of client.fetch(`${sinceUid + 1}:*`, { uid: true, envelope: true, internalDate: true }, { uid: true })) {
       if (msg.uid > maxUid) maxUid = msg.uid;
+      if (msg.uid <= sinceUid) continue; // N:* 重撈的舊信
       const dedupKey = `imap:${uidValidity}:${msg.uid}`;
-      if (processed.has(dedupKey)) continue; // N:* 會重撈最後一封，靠去重略過
+      if (processed.has(dedupKey)) continue;
 
       processed.add(dedupKey);
       const s = loadState();
@@ -175,8 +179,16 @@ async function scanNewMail(client, reason) {
       s.lastUid = Math.max(Number(s.lastUid || 0), msg.uid);
       saveState(s);
 
+      // 偵測延遲 = 現在 - 信件 internalDate（看是「信來得慢」還是「偵測慢」）
+      const recv = msg.internalDate ? new Date(msg.internalDate).getTime() : null;
+      if (recv) {
+        const lagSec = Math.round((Date.now() - recv) / 1000);
+        console.log(`[imap] UID ${msg.uid} 偵測延遲約 ${lagSec}s（信件時間 ${new Date(recv).toISOString()}）`);
+      }
+
       found++;
-      const source = msg.source;
+      const full = await client.fetchOne(msg.uid, { source: true }, { uid: true });
+      const source = full.source;
       enqueue(() => processMessage(dedupKey, source));
     }
 
@@ -216,7 +228,7 @@ async function runOnce() {
       console.error('[imap] 補掃失敗:', err.message)
     );
 
-    console.log('[imap] IDLE 監聽中，等待新信件...（Ctrl+C 結束）');
+    console.log(`[imap] IDLE 監聽中（定時補掃每 ${Math.round(BACKSTOP_MS / 1000)}s 當後盾），等待新信件...（Ctrl+C 結束）`);
 
     client.on('exists', (data) => {
       console.log(`[imap] 收到新信事件: ${data.prevCount} -> ${data.count}`);
@@ -225,8 +237,22 @@ async function runOnce() {
       );
     });
 
-    // 常駐直到連線關閉（斷線由外層重連）
-    await new Promise((resolve) => client.once('close', resolve));
+    // 定時補掃後盾：即使 Gmail 的 IDLE 推送延遲，也能在 BACKSTOP_MS 內抓到新信
+    let timer = null;
+    if (BACKSTOP_MS > 0) {
+      timer = setInterval(() => {
+        scanNewMail(client, '定時補掃').catch((err) =>
+          console.error('[imap] 定時補掃失敗:', err.message)
+        );
+      }, BACKSTOP_MS);
+    }
+
+    try {
+      // 常駐直到連線關閉（斷線由外層重連）
+      await new Promise((resolve) => client.once('close', resolve));
+    } finally {
+      if (timer) clearInterval(timer);
+    }
     console.log('[imap] 連線已關閉');
   } finally {
     lock.release();
