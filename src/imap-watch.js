@@ -214,12 +214,30 @@ async function runOnce() {
     secure: true,
     auth: { user: IMAP_USER, pass: IMAP_PASS },
     logger: false,
+    // 拉長 socket 閒置容忍，減少（Kaspersky 掃描長連線造成的）false「Socket timeout」
+    socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT_MS || 180000),
+    // 較頻繁地重發 IDLE，維持連線活性
+    maxIdleTime: Number(process.env.IMAP_MAX_IDLE_MS || 240000),
   });
-
-  client.on('error', (err) => console.error('[imap] 連線錯誤:', err.message));
 
   await client.connect();
   const lock = await client.getMailboxLock('INBOX');
+
+  // 用一個 promise 控制本次連線生命週期；任何「該重連」的訊號都呼叫 finish()
+  let finish;
+  const lifecycle = new Promise((resolve) => { finish = resolve; });
+  let done = false;
+  const end = (why) => {
+    if (done) return;
+    done = true;
+    console.log(`[imap] 結束本次連線並重連：${why}`);
+    finish();
+  };
+
+  client.on('error', (err) => end('連線錯誤: ' + err.message));
+  client.on('close', () => end('連線已關閉'));
+
+  let timer = null;
   try {
     console.log(`[imap] 已連線 ${IMAP_HOST} (${IMAP_USER})，INBOX 現有 ${client.mailbox.exists} 封`);
 
@@ -237,25 +255,29 @@ async function runOnce() {
       );
     });
 
-    // 定時補掃後盾：即使 Gmail 的 IDLE 推送延遲，也能在 BACKSTOP_MS 內抓到新信
-    let timer = null;
+    // 定時補掃後盾 + 連線健康檢查：
+    //  - 連線已死（usable=false）→ 強制重連，避免卡在殭屍狀態
+    //  - 掃描報連線錯誤 → 同樣強制重連
     if (BACKSTOP_MS > 0) {
       timer = setInterval(() => {
-        scanNewMail(client, '定時補掃').catch((err) =>
-          console.error('[imap] 定時補掃失敗:', err.message)
-        );
+        if (!client.usable) { end('偵測到連線不可用'); return; }
+        scanNewMail(client, '定時補掃').catch((err) => {
+          if (/not available|connection|closed|socket|timeout/i.test(err.message)) {
+            end('掃描發現連線中斷: ' + err.message);
+          } else {
+            console.error('[imap] 定時補掃失敗:', err.message);
+          }
+        });
       }, BACKSTOP_MS);
     }
 
-    try {
-      // 常駐直到連線關閉（斷線由外層重連）
-      await new Promise((resolve) => client.once('close', resolve));
-    } finally {
-      if (timer) clearInterval(timer);
-    }
-    console.log('[imap] 連線已關閉');
+    // 常駐直到 end() 被呼叫（close / error / 連線不可用）
+    await lifecycle;
   } finally {
+    if (timer) clearInterval(timer);
     lock.release();
+    // 確保連線真的關閉，讓下一輪乾淨重連
+    try { await client.close(); } catch { /* 已關閉 */ }
   }
 }
 
