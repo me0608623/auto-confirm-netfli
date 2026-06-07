@@ -193,6 +193,9 @@ npm test                # 跑煙霧測試
 - 停止：工作管理員結束 `node.exe`，或登出
 - 停用開機自啟：刪除「啟動」資料夾的 `NetflixHouseholdBot.lnk`
 - 調整擬真延遲：改 `.env` 的 `DELAY_*` / `CLICK_PAUSE_*` 後**重啟 watcher**才生效
+- 觸發模式 `WATCH_MODE`（改後重啟）：
+  - `poll`（預設）：短連線輪詢，每 `POLL_INTERVAL_MS`（預設 12s）連一次就斷。**最穩**，能繞過 Kaspersky 等 TLS 攔截防毒對長連線的掐斷。本機請用此模式。
+  - `idle`：IMAP IDLE 常駐，近即時觸發。**僅建議用在沒有 TLS 攔截防毒、網路穩的常駐機**；在會殺長連線的環境會反覆 Socket timeout。
 
 ---
 

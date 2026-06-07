@@ -251,7 +251,7 @@ async function pollOnce() {
   }
 }
 
-(async () => {
+async function runPollLoop() {
   console.log(`[imap] 短連線輪詢模式，每 ${Math.round(POLL_INTERVAL_MS / 1000)}s 檢查一次 (${IMAP_USER})`);
   let firstError = true;
   for (;;) {
@@ -259,11 +259,7 @@ async function pollOnce() {
       await withTimeout(pollOnce(), POLL_TIMEOUT_MS, '輪詢');
       firstError = true;
     } catch (err) {
-      // 認證錯誤直接結束，重試無意義
-      if (err.authenticationFailed || /AUTHENTICATIONFAILED|invalid credentials/i.test(err.message || '')) {
-        console.error('[imap] 認證失敗：請確認 IMAP_USER / IMAP_APP_PASSWORD（需為應用程式密碼，非一般登入密碼）');
-        process.exit(1);
-      }
+      if (isAuthError(err)) exitOnAuth();
       // 連線類錯誤是這個環境的常態，僅在狀態變化時記錄一次，避免洗版
       if (firstError) {
         console.error('[imap] 輪詢失敗（將持續重試）:', err.message);
@@ -272,4 +268,100 @@ async function pollOnce() {
     }
     await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
-})();
+}
+
+// ---------------------------------------------------------------------------
+// IDLE 常駐模式（適合「沒有 TLS 攔截防毒、網路穩」的機器，可拿到近即時觸發）。
+// 含強化：連線後補掃、exists 即時、每 BACKSTOP_MS 健康檢查，連線一死即乾淨重連。
+// ---------------------------------------------------------------------------
+async function runIdleConnection() {
+  const client = new ImapFlow({
+    host: IMAP_HOST,
+    port: IMAP_PORT,
+    secure: true,
+    auth: { user: IMAP_USER, pass: IMAP_PASS },
+    logger: false,
+    socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT_MS || 90000),
+    maxIdleTime: Number(process.env.IMAP_MAX_IDLE_MS || 120000),
+  });
+
+  await client.connect();
+  const lock = await client.getMailboxLock('INBOX');
+  scanning = false;
+
+  let finish;
+  const lifecycle = new Promise((resolve) => { finish = resolve; });
+  let done = false;
+  const end = (why) => { if (done) return; done = true; console.log(`[imap] 結束本次連線並重連：${why}`); finish(); };
+
+  client.on('error', (err) => end('連線錯誤: ' + err.message));
+  client.on('close', () => end('連線已關閉'));
+
+  let timer = null;
+  try {
+    console.log(`[imap] 已連線 ${IMAP_HOST} (${IMAP_USER})，INBOX 現有 ${client.mailbox.exists} 封`);
+    await scanNewMail(client, '連線後補掃').catch((e) => console.error('[imap] 補掃失敗:', e.message));
+    console.log(`[imap] IDLE 監聽中（健康檢查每 ${Math.round(BACKSTOP_MS / 1000)}s），等待新信件...`);
+
+    client.on('exists', (data) => {
+      console.log(`[imap] 收到新信事件: ${data.prevCount} -> ${data.count}`);
+      scanNewMail(client, 'exists 事件').catch((e) => {
+        if (/not available|connection|closed|socket|timeout/i.test(e.message)) end('掃描連線中斷: ' + e.message);
+        else console.error('[imap] 抓取新信失敗:', e.message);
+      });
+    });
+
+    if (BACKSTOP_MS > 0) {
+      timer = setInterval(() => {
+        if (!client.usable) { end('偵測到連線不可用'); return; }
+        scanNewMail(client, '定時補掃').catch((e) => {
+          if (/not available|connection|closed|socket|timeout/i.test(e.message)) end('掃描連線中斷: ' + e.message);
+          else console.error('[imap] 定時補掃失敗:', e.message);
+        });
+      }, BACKSTOP_MS);
+    }
+
+    await lifecycle;
+  } finally {
+    if (timer) clearInterval(timer);
+    lock.release();
+    try { await client.close(); } catch { /* ignore */ }
+  }
+}
+
+async function runIdleLoop() {
+  console.log(`[imap] IDLE 常駐模式 (${IMAP_USER})`);
+  let attempt = 0;
+  for (;;) {
+    try {
+      await runIdleConnection();
+      attempt = 0;
+    } catch (err) {
+      if (isAuthError(err)) exitOnAuth();
+      console.error('[imap] 連線失敗:', err.message);
+    }
+    attempt++;
+    const delaySec = Math.min(60, 5 * attempt);
+    console.log(`[imap] ${delaySec}s 後重新連線（第 ${attempt} 次）...`);
+    await new Promise((r) => setTimeout(r, delaySec * 1000));
+  }
+}
+
+function isAuthError(err) {
+  return !!(err && (err.authenticationFailed || /AUTHENTICATIONFAILED|invalid credentials/i.test(err.message || '')));
+}
+function exitOnAuth() {
+  console.error('[imap] 認證失敗：請確認 IMAP_USER / IMAP_APP_PASSWORD（需為應用程式密碼，非一般登入密碼）');
+  process.exit(1);
+}
+
+// ---------------------------------------------------------------------------
+// 進入點：WATCH_MODE=poll（預設，最穩，適合有 Kaspersky 等 TLS 攔截的機器）
+//        WATCH_MODE=idle（近即時，適合乾淨/網路穩的常駐機）
+// ---------------------------------------------------------------------------
+const WATCH_MODE = (process.env.WATCH_MODE || 'poll').toLowerCase();
+if (WATCH_MODE === 'idle') {
+  runIdleLoop();
+} else {
+  runPollLoop();
+}
