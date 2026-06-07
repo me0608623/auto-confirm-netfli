@@ -160,13 +160,21 @@ async function scanNewMail(client, reason) {
       return;
     }
 
+    // 便宜短路：用 uidNext 判斷有無新信，沒有就不抓（避免每輪白抓內文）
+    const highest = Math.max(0, Number(client.mailbox.uidNext || 1) - 1);
+    if (highest <= sinceUid) {
+      return; // 無新信
+    }
+
     const processed = new Set(state.processedMessageIds || []);
     let maxUid = sinceUid;
     let found = 0;
 
-    // 先用 envelope（便宜）掃 UID 範圍，找出真正的新信，再針對新信抓 source。
-    // 第 3 參數 {uid:true} 表示範圍以 UID 解讀；`N:*` 會重撈最後一封，靠下方條件略過。
-    for await (const msg of client.fetch(`${sinceUid + 1}:*`, { uid: true, envelope: true, internalDate: true }, { uid: true })) {
+    // 單一 fetch 直接連 source 一起抓，不在迴圈內再開 fetchOne（同一連線一次只能跑一個
+    // 指令，巢狀 fetch 會死鎖）。`N:*` 會重撈最後一封，靠下方條件略過。
+    // 先把要處理的收集起來，迴圈結束（fetch 串流關閉）後再 enqueue。
+    const toProcess = [];
+    for await (const msg of client.fetch(`${sinceUid + 1}:*`, { uid: true, envelope: true, internalDate: true, source: true }, { uid: true })) {
       if (msg.uid > maxUid) maxUid = msg.uid;
       if (msg.uid <= sinceUid) continue; // N:* 重撈的舊信
       const dedupKey = `imap:${uidValidity}:${msg.uid}`;
@@ -187,9 +195,11 @@ async function scanNewMail(client, reason) {
       }
 
       found++;
-      const full = await client.fetchOne(msg.uid, { source: true }, { uid: true });
-      const source = full.source;
-      enqueue(() => processMessage(dedupKey, source));
+      toProcess.push({ dedupKey, source: msg.source });
+    }
+
+    for (const item of toProcess) {
+      enqueue(() => processMessage(item.dedupKey, item.source));
     }
 
     // 更新高水位（即使沒有新信也記錄目前最大）
@@ -205,99 +215,61 @@ async function scanNewMail(client, reason) {
 }
 
 // ---------------------------------------------------------------------------
-// 連線 + IDLE 常駐（imapflow 閒置時自動進入 IDLE，新信觸發 'exists' 事件）
+// 短連線輪詢：每輪「連上 → 掃 lastUid 之後的新信 → 處理 → 斷線」。
+// 為何不用 IDLE：本機環境（Kaspersky/網路）會殺長連線，IDLE 連線反覆 Socket
+// timeout、甚至卡死；短連線每次只活 2-3 秒，來不及被殺，遠比 IDLE 穩定。
+// processMessage（Playwright/SMTP）不依賴此 IMAP 連線，掃完即可斷線。
 // ---------------------------------------------------------------------------
-async function runOnce() {
+const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 12000);
+const POLL_TIMEOUT_MS = Number(process.env.POLL_TIMEOUT_MS || 45000);
+
+function withTimeout(promise, ms, label) {
+  let t;
+  const timeout = new Promise((_, reject) => {
+    t = setTimeout(() => reject(new Error(`${label} 逾時 ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(t));
+}
+
+async function pollOnce() {
   const client = new ImapFlow({
     host: IMAP_HOST,
     port: IMAP_PORT,
     secure: true,
     auth: { user: IMAP_USER, pass: IMAP_PASS },
     logger: false,
-    // 拉長 socket 閒置容忍，減少（Kaspersky 掃描長連線造成的）false「Socket timeout」
-    socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT_MS || 180000),
-    // 較頻繁地重發 IDLE，維持連線活性
-    maxIdleTime: Number(process.env.IMAP_MAX_IDLE_MS || 240000),
+    socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT_MS || 30000),
   });
-
+  scanning = false; // 每輪獨立，重置旗標
   await client.connect();
   const lock = await client.getMailboxLock('INBOX');
-
-  // 用一個 promise 控制本次連線生命週期；任何「該重連」的訊號都呼叫 finish()
-  let finish;
-  const lifecycle = new Promise((resolve) => { finish = resolve; });
-  let done = false;
-  const end = (why) => {
-    if (done) return;
-    done = true;
-    console.log(`[imap] 結束本次連線並重連：${why}`);
-    finish();
-  };
-
-  client.on('error', (err) => end('連線錯誤: ' + err.message));
-  client.on('close', () => end('連線已關閉'));
-
-  let timer = null;
   try {
-    console.log(`[imap] 已連線 ${IMAP_HOST} (${IMAP_USER})，INBOX 現有 ${client.mailbox.exists} 封`);
-
-    // 連線/重連後先補掃：處理斷線期間到達、不會再觸發 'exists' 的新信
-    await scanNewMail(client, '連線後補掃').catch((err) =>
-      console.error('[imap] 補掃失敗:', err.message)
-    );
-
-    console.log(`[imap] IDLE 監聽中（定時補掃每 ${Math.round(BACKSTOP_MS / 1000)}s 當後盾），等待新信件...（Ctrl+C 結束）`);
-
-    client.on('exists', (data) => {
-      console.log(`[imap] 收到新信事件: ${data.prevCount} -> ${data.count}`);
-      scanNewMail(client, 'exists 事件').catch((err) =>
-        console.error('[imap] 抓取新信失敗:', err.message)
-      );
-    });
-
-    // 定時補掃後盾 + 連線健康檢查：
-    //  - 連線已死（usable=false）→ 強制重連，避免卡在殭屍狀態
-    //  - 掃描報連線錯誤 → 同樣強制重連
-    if (BACKSTOP_MS > 0) {
-      timer = setInterval(() => {
-        if (!client.usable) { end('偵測到連線不可用'); return; }
-        scanNewMail(client, '定時補掃').catch((err) => {
-          if (/not available|connection|closed|socket|timeout/i.test(err.message)) {
-            end('掃描發現連線中斷: ' + err.message);
-          } else {
-            console.error('[imap] 定時補掃失敗:', err.message);
-          }
-        });
-      }, BACKSTOP_MS);
-    }
-
-    // 常駐直到 end() 被呼叫（close / error / 連線不可用）
-    await lifecycle;
+    await scanNewMail(client, '輪詢');
   } finally {
-    if (timer) clearInterval(timer);
     lock.release();
-    // 確保連線真的關閉，讓下一輪乾淨重連
-    try { await client.close(); } catch { /* 已關閉 */ }
+    try { await client.logout(); } catch { try { await client.close(); } catch { /* ignore */ } }
   }
 }
 
 (async () => {
-  let attempt = 0;
+  console.log(`[imap] 短連線輪詢模式，每 ${Math.round(POLL_INTERVAL_MS / 1000)}s 檢查一次 (${IMAP_USER})`);
+  let firstError = true;
   for (;;) {
     try {
-      await runOnce();
-      attempt = 0; // 正常斷線，重置退避
+      await withTimeout(pollOnce(), POLL_TIMEOUT_MS, '輪詢');
+      firstError = true;
     } catch (err) {
-      console.error('[imap] 失敗:', err.message);
       // 認證錯誤直接結束，重試無意義
-      if (err.authenticationFailed || /auth/i.test(err.message)) {
+      if (err.authenticationFailed || /AUTHENTICATIONFAILED|invalid credentials/i.test(err.message || '')) {
         console.error('[imap] 認證失敗：請確認 IMAP_USER / IMAP_APP_PASSWORD（需為應用程式密碼，非一般登入密碼）');
         process.exit(1);
       }
+      // 連線類錯誤是這個環境的常態，僅在狀態變化時記錄一次，避免洗版
+      if (firstError) {
+        console.error('[imap] 輪詢失敗（將持續重試）:', err.message);
+        firstError = false;
+      }
     }
-    attempt++;
-    const delaySec = Math.min(60, 5 * attempt);
-    console.log(`[imap] ${delaySec}s 後重新連線（第 ${attempt} 次）...`);
-    await new Promise((r) => setTimeout(r, delaySec * 1000));
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
 })();
