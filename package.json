@@ -6,6 +6,7 @@
   "scripts": {
     "imap": "node --use-system-ca src/imap-watch.js",
     "netflix-login": "node --use-system-ca src/netflix-login.js",
+    "netflix-login-auto": "node --use-system-ca src/netflix-login-auto.js",
     "start": "node src/server.js",
     "watch": "node src/watch.js",
     "watch:stop": "node src/watch.js --stop",

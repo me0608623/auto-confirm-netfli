@@ -27,7 +27,30 @@ const { simpleParser } = require('mailparser');
 const { loadState, saveState, maskUrl } = require('./gmail');
 const { findNetflixCandidates } = require('./parser');
 const { openAndConfirm, openAndGetOtp } = require('./browser');
+const { autoLogin } = require('./netflix-login-auto');
 const { sendMail } = require('./mailer');
+
+// 登入過期時是否自動重登（email 登入碼，無人值守）。預設開。
+const AUTO_RELOGIN = String(process.env.AUTO_RELOGIN || 'true').toLowerCase() !== 'false';
+// 自動重登瀏覽器是否無頭。預設有頭（需 DISPLAY；登入頁有 reCAPTCHA，有頭較不易被擋）。
+const AUTO_RELOGIN_HEADLESS = String(process.env.AUTO_RELOGIN_HEADLESS || 'false').toLowerCase() === 'true';
+
+// 自動重登並回報結果；成功回傳 true
+async function tryAutoRelogin(reason) {
+  if (!AUTO_RELOGIN) {
+    console.log('[imap] AUTO_RELOGIN=false，略過自動重登');
+    return false;
+  }
+  console.log(`[imap] 偵測到登入過期（${reason}），啟動自動重登…`);
+  try {
+    await autoLogin({ headless: AUTO_RELOGIN_HEADLESS });
+    console.log('[imap] 自動重登成功');
+    return true;
+  } catch (e) {
+    console.error('[imap] 自動重登失敗:', e.message);
+    return false;
+  }
+}
 
 const IMAP_HOST = process.env.IMAP_HOST || 'imap.gmail.com';
 const IMAP_PORT = Number(process.env.IMAP_PORT || 993);
@@ -87,14 +110,30 @@ async function processMessage(dedupKey, source) {
 
   if (cand.type === 'household-confirm') {
     // 狀況一：點確認按鈕（含跳轉頁），完成後回傳通知信
-    const result = await openAndConfirm(cand.href);
+    let result = await openAndConfirm(cand.href);
     console.log(`[imap] 完成(household-confirm): 點擊 ${result.clickCount || 0} 次 finalUrl=${result.finalUrl}`);
+
+    // 登入過期 → 自動重登後重試一次
+    let reloggedIn = false;
+    if (result.needLogin) {
+      reloggedIn = await tryAutoRelogin('household-confirm 被導向登入頁');
+      if (reloggedIn) {
+        console.log('[imap] 重登後重試 household 確認…');
+        result = await openAndConfirm(cand.href);
+        console.log(`[imap] 重試完成(household-confirm): 點擊 ${result.clickCount || 0} 次 finalUrl=${result.finalUrl}`);
+      }
+    }
 
     let subject;
     if (result.needLogin) {
-      subject = '自動腳本：Netflix 登入已過期，需重新執行 netflix-login';
+      // 重登失敗，或重登後仍被導向登入頁
+      subject = reloggedIn
+        ? '自動腳本：已自動重登但仍無法確認（連結可能已過期）'
+        : '自動腳本：Netflix 登入已過期且自動重登失敗，需人工處理';
     } else if ((result.clickCount || 0) > 0) {
-      subject = '自動腳本已經協助更新同戶裝置確認';
+      subject = reloggedIn
+        ? '自動腳本已自動重登並協助更新同戶裝置確認'
+        : '自動腳本已經協助更新同戶裝置確認';
     } else {
       subject = '自動腳本：未找到確認按鈕（可能連結已過期或已處理）';
     }
@@ -112,9 +151,16 @@ async function processMessage(dedupKey, source) {
     }
   } else if (cand.type === 'travel-otp') {
     // 狀況二：讀 OTP → 以代碼為標題寄信給自己
-    const result = await openAndGetOtp(cand.href);
+    let result = await openAndGetOtp(cand.href);
+    if (!result.code && result.needLogin) {
+      const reloggedIn = await tryAutoRelogin('travel-otp 被導向登入頁');
+      if (reloggedIn) {
+        console.log('[imap] 重登後重試讀取 OTP…');
+        result = await openAndGetOtp(cand.href);
+      }
+    }
     if (!result.code) {
-      console.error('[imap] 未取得 OTP 代碼（可能需重新登入），不寄信');
+      console.error('[imap] 未取得 OTP 代碼（重登後仍失敗或連結過期），不寄信');
       return;
     }
     await sendMail({
