@@ -154,6 +154,10 @@ node --use-system-ca test\verify-login.js  # 驗證 Netflix 登入狀態是否�
 
 ## ⚠️ 環境地雷（務必知道）
 
+- **【Linux 本機】只能跑一個 watcher 服務**：`netflix-bot.service`（systemd --user）是唯一正式服務；`netflix-imap-bot.service` 是重複的舊服務，已於 2026-07-15 停用。**不要再啟用**——兩條 IMAP 連線會互搶 Gmail 連線、互寫 `data/state.json` 與 `logs/bot.log`，造成偵測延遲數小時。改 `src/*.js` 或 `.env` 後用 `systemctl --user restart netflix-bot.service` 重啟。
+
+- **Gmail IMAP 不會對 SEARCH 公佈新信**：同一條 session 中，Gmail 只在 **NOOP 或 IDLE 推送**時才向 client 公佈新到的信；單發 `UID SEARCH` 永遠看不到未公佈的新信。因此 `scanNewMail` 的定時補掃**必須先 `client.noop()` 再 SEARCH**（2026-07-15 修正；也不可用 `mailbox.uidNext` 短路判斷——IDLE 期間該值不更新）。此修正後實測端到端偵測延遲 ~5s（BACKSTOP_MS=5000）。
+
 - **防毒攔截 TLS（如 Kaspersky）**：會以自簽憑證（CN=invalid2.invalid）攔截 Node 對外 TLS，造成 `self-signed certificate in certificate chain`。
   解法：Node 連線一律加 **`--use-system-ca`**（讓 Node 改用 Windows 憑證庫）。**所有 npm scripts 與 start-bot.bat 已內建此旗標**。新機若沒有這類防毒，加著也無害。
 

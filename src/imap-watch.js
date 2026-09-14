@@ -206,9 +206,16 @@ async function scanNewMail(client, reason) {
       return;
     }
 
-    // 便宜短路：用 uidNext 判斷有無新信，沒有就不抓（避免每輪白抓內文）
-    const highest = Math.max(0, Number(client.mailbox.uidNext || 1) - 1);
-    if (highest <= sinceUid) {
+    // 輕量探測：UID SEARCH 找出高水位之後的新信（不抓內文）。
+    // 不可依賴 client.mailbox.uidNext —— IDLE 期間該值不會更新，一旦 exists 推送
+    // 漏接，定時補掃會永遠短路成「無新信」，直到重連才補到（曾造成數小時延遲）。
+    // Gmail 只在 NOOP / IDLE 推送時才向本 session 公佈新信；先 NOOP 逼出
+    // 未公佈的 EXISTS，否則接下來的 UID SEARCH 永遠看不到新信
+    await client.noop();
+    const probe = await client.search({ uid: `${sinceUid + 1}:*` }, { uid: true });
+    const newUids = (probe || []).filter((u) => u > sinceUid); // `N:*` 至少會回最後一封舊信
+    if (process.env.DEBUG_SCAN) console.log(`[imap] probe(${reason}) since=${sinceUid} raw=${JSON.stringify(probe)} new=${JSON.stringify(newUids)}`);
+    if (newUids.length === 0) {
       return; // 無新信
     }
 
@@ -217,10 +224,10 @@ async function scanNewMail(client, reason) {
     let found = 0;
 
     // 單一 fetch 直接連 source 一起抓，不在迴圈內再開 fetchOne（同一連線一次只能跑一個
-    // 指令，巢狀 fetch 會死鎖）。`N:*` 會重撈最後一封，靠下方條件略過。
+    // 指令，巢狀 fetch 會死鎖）。
     // 先把要處理的收集起來，迴圈結束（fetch 串流關閉）後再 enqueue。
     const toProcess = [];
-    for await (const msg of client.fetch(`${sinceUid + 1}:*`, { uid: true, envelope: true, internalDate: true, source: true }, { uid: true })) {
+    for await (const msg of client.fetch(newUids.join(','), { uid: true, envelope: true, internalDate: true, source: true }, { uid: true })) {
       if (msg.uid > maxUid) maxUid = msg.uid;
       if (msg.uid <= sinceUid) continue; // N:* 重撈的舊信
       const dedupKey = `imap:${uidValidity}:${msg.uid}`;
@@ -241,11 +248,17 @@ async function scanNewMail(client, reason) {
       }
 
       found++;
-      toProcess.push({ dedupKey, source: msg.source });
+      toProcess.push({ dedupKey, source: msg.source, recv });
     }
 
     for (const item of toProcess) {
-      enqueue(() => processMessage(item.dedupKey, item.source));
+      enqueue(() =>
+        processMessage(item.dedupKey, item.source).then(() => {
+          if (item.recv) {
+            console.log(`[imap] ${item.dedupKey} 端到端耗時 ${Math.round((Date.now() - item.recv) / 1000)}s（信件抵達 → 處理完成）`);
+          }
+        })
+      );
     }
 
     // 更新高水位（即使沒有新信也記錄目前最大）
@@ -327,8 +340,9 @@ async function runIdleConnection() {
     secure: true,
     auth: { user: IMAP_USER, pass: IMAP_PASS },
     logger: false,
-    socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT_MS || 90000),
-    maxIdleTime: Number(process.env.IMAP_MAX_IDLE_MS || 120000),
+    // 收緊逾時：死連線越早被判定，越早重連補掃（目標：任何時刻寄信 30s 內處理完）
+    socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT_MS || 30000),
+    maxIdleTime: Number(process.env.IMAP_MAX_IDLE_MS || 55000),
   });
 
   await client.connect();
@@ -387,7 +401,7 @@ async function runIdleLoop() {
       console.error('[imap] 連線失敗:', err.message);
     }
     attempt++;
-    const delaySec = Math.min(60, 5 * attempt);
+    const delaySec = Math.min(20, 5 * attempt);
     console.log(`[imap] ${delaySec}s 後重新連線（第 ${attempt} 次）...`);
     await new Promise((r) => setTimeout(r, delaySec * 1000));
   }

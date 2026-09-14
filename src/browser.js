@@ -86,7 +86,9 @@ async function openAndConfirm(candidateUrl) {
 
   try {
     await page.goto(candidateUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+    // Netflix 頁面持續打 beacon，networkidle 常等好幾十秒才逾時；短等即可，
+    // 後面的 waitFor(confirmButton) 才是真正的就緒判斷
+    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
     console.log(`[browser] 已載入: ${maskUrl(page.url())}`);
 
     // 被導向登入頁 = 登入狀態不存在或已過期，無法確認
@@ -136,7 +138,7 @@ async function openAndConfirm(candidateUrl) {
       console.log(`[browser] 第 ${step + 1} 步：找到按鈕 "${label}"，自動點擊`);
       await confirmButton.click(); // Playwright 元素點擊，非座標點擊
       clickCount++;
-      await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+      await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
       console.log(`[browser] 點擊後頁面: ${maskUrl(page.url())}`);
       await maybeShot(page, `household-step${step + 1}-after.png`);
 
@@ -167,7 +169,7 @@ async function openAndGetOtp(candidateUrl) {
 
   try {
     await page.goto(candidateUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
     console.log(`[browser] 已載入: ${maskUrl(page.url())}`);
 
     if (/\/login/i.test(page.url())) {
