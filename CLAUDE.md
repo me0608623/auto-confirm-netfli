@@ -21,7 +21,7 @@
 
 ### 設定步驟（依序執行）
 1. 確認 Node.js 18+：`node --version`（沒有就請使用者 `winget install OpenJS.NodeJS.LTS` 後重開終端機）。
-2. 一鍵安裝：`powershell -ExecutionPolicy Bypass -File .\setup.ps1`（= `npm install` + `npx playwright install chromium` + 建立開機自啟捷徑）。
+2. 一鍵安裝：`powershell -ExecutionPolicy Bypass -File .\setup.ps1`（= `npm install` + `npx playwright install chromium` + 建立開機自啟捷徑 + 註冊每 10 分鐘的 `NetflixBotHealthcheck` 排程任務）。
 3. 建立 `.env`（向使用者要 `IMAP_APP_PASSWORD`，見上）。
 4. `npm run netflix-login`（使用者手動登入 Netflix）。
 5. 驗證：
@@ -154,6 +154,8 @@ node --use-system-ca test\verify-login.js  # 驗證 Netflix 登入狀態是否�
 
 ## ⚠️ 環境地雷（務必知道）
 
+- **三層保險（兩平台對照）**：第一層 = watcher 內建自動重登（`AUTO_RELOGIN`，跨平台）；第二層 = 自啟 + 掛掉自動重啟（Windows：啟動捷徑 → `start-hidden.vbs` → `start-bot.bat` 重啟迴圈｜Linux：systemd `netflix-bot.service`）；第三層 = 每 10 分鐘健康檢查，watcher 死了拉起、session ≥24h 主動重登（Windows：`NetflixBotHealthcheck` 排程任務 → `healthcheck.ps1`｜Linux：cron → `healthcheck.sh`）。Windows 的重登走有頭瀏覽器，排程任務設「僅使用者登入時執行」，機器需保持登入桌面 session。
+
 - **【Linux 本機】只能跑一個 watcher 服務**：`netflix-bot.service`（systemd --user）是唯一正式服務；`netflix-imap-bot.service` 是重複的舊服務，已於 2026-07-15 停用。**不要再啟用**——兩條 IMAP 連線會互搶 Gmail 連線、互寫 `data/state.json` 與 `logs/bot.log`，造成偵測延遲數小時。改 `src/*.js` 或 `.env` 後用 `systemctl --user restart netflix-bot.service` 重啟。
 
 - **Gmail IMAP 不會對 SEARCH 公佈新信**：同一條 session 中，Gmail 只在 **NOOP 或 IDLE 推送**時才向 client 公佈新到的信；單發 `UID SEARCH` 永遠看不到未公佈的新信。因此 `scanNewMail` 的定時補掃**必須先 `client.noop()` 再 SEARCH**（2026-07-15 修正；也不可用 `mailbox.uidNext` 短路判斷——IDLE 期間該值不更新）。此修正後實測端到端偵測延遲 ~5s（BACKSTOP_MS=5000）。
@@ -193,9 +195,10 @@ npm run imap            # 啟動 watcher（前景）
 npm run netflix-login   # 重新取得 Netflix 登入狀態
 npm test                # 跑煙霧測試
 ```
-- 看狀態：`logs\bot.log`
-- 停止：工作管理員結束 `node.exe`，或登出
+- 看狀態：`logs\bot.log`；健康檢查記錄在 `logs\healthcheck.log`
+- 停止：工作管理員結束 `node.exe`，或登出（注意：健康檢查任務會把 watcher 拉回來，要真正停用見下兩行）
 - 停用開機自啟：刪除「啟動」資料夾的 `NetflixHouseholdBot.lnk`
+- 停用健康檢查：`Unregister-ScheduledTask -TaskName NetflixBotHealthcheck -Confirm:$false`
 - 調整擬真延遲：改 `.env` 的 `DELAY_*` / `CLICK_PAUSE_*` 後**重啟 watcher**才生效
 - 觸發模式 `WATCH_MODE`（改後重啟）：
   - `poll`（預設）：短連線輪詢，每 `POLL_INTERVAL_MS`（預設 12s）連一次就斷。**最穩**，能繞過 Kaspersky 等 TLS 攔截防毒對長連線的掐斷。本機請用此模式。

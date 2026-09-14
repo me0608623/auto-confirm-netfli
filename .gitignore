@@ -9,3 +9,9 @@ data/
 # 打包檔與截圖
 *.zip
 *.png
+
+# 其他專案/工具誤生成的產物（2026-09-14 曾清掉上千個 quanwen 巡檢腳本殘留）
+.next/
+test-results/
+pnpm-lock.yaml
+.claude/
