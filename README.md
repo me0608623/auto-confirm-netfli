@@ -11,40 +11,75 @@
 
 ---
 
-## 🟢 IMAP IDLE 模式（推薦）— 快速開始
+## 🪟 Windows 部署（正式方式）
 
-完全本機、零雲端設定。Gmail IMAP 伺服器透過 IDLE 主動推送新信事件（非 polling）。
+完全本機、零雲端設定。Gmail IMAP 直連本機常駐 watcher（預設 `WATCH_MODE=poll` 短連線輪詢，最穩；乾淨環境可改 `idle` 近即時）。
 
-### 設定步驟
+### 前置需求
 
-1. **開啟兩步驟驗證**：<https://myaccount.google.com/security> → 兩步驟驗證
-2. **產生應用程式密碼**：<https://myaccount.google.com/apppasswords> → 名稱隨意（如 `netflix-bot`）→ 複製 16 碼密碼
-3. **填 `.env`**：
+- Windows 10/11，**該機器需保持登入桌面 session**（自動重登走有頭瀏覽器；排程任務設「僅使用者登入時執行」）
+- Node.js **20.6+**（`--use-system-ca` 旗標需要）：`winget install OpenJS.NodeJS.LTS`，裝完**重開終端機**
+- 一組 Gmail（開兩步驟驗證）+ 同一使用者的 Netflix 帳號
+
+### 部署步驟（依序）
+
+1. **取得專案**：`git clone` 或解壓到任意資料夾（腳本用 `%~dp0` / `$PSScriptRoot` 自動定位，路徑不限）。
+
+2. **一鍵安裝**（在專案資料夾）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\setup.ps1
+   ```
+   自動完成 4 件事：`npm install` → `npx playwright install chromium` → 「啟動」資料夾建立開機自啟捷徑 `NetflixHouseholdBot.lnk` → 註冊 `NetflixBotHealthcheck` 排程任務（每 10 分鐘健康檢查）。
+
+3. **建立 `.env`**（機密不在 git 裡，clone 後必須自建）：
+   ```powershell
+   copy .env.example .env
+   ```
    ```ini
    IMAP_USER=you@gmail.com
-   IMAP_APP_PASSWORD=xxxx xxxx xxxx xxxx
+   IMAP_APP_PASSWORD=xxxx xxxx xxxx xxxx   # 16 碼「應用程式密碼」，非登入密碼
    HEADLESS=true
    ```
-4. **登入 Netflix（必要，只需一次）**：
+   應用程式密碼：<https://myaccount.google.com/apppasswords>（需先開兩步驟驗證）。
+
+4. **登入 Netflix（只需一次）**：
    ```powershell
    npm run netflix-login
    ```
-   會開啟瀏覽器，請**手動登入 Netflix**，登入後回終端機按 Enter，登入狀態存到 `data/netflix-state.json`。
-   > 為何需要：Netflix 的 household 確認連結要求瀏覽器已登入該帳號，否則會被導向登入頁而無法點確認。
-   > 此狀態會過期（數週～數月），watcher log 若出現「被導向登入頁」就重跑本指令。
-5. **啟動**：
-   ```powershell
-   cd C:\Users\me060\Documents\gmail-netflix-household
-   npm install
-   npx playwright install chromium
-   npm run imap
-   ```
+   開瀏覽器**手動登入** Netflix，偵測到進入 `/browse` 自動存 `data/netflix-state.json`。
+   > 為何需要：household 確認連結要求瀏覽器已登入，否則被導向登入頁。
+   > 之後 session 過期不用管：watcher 內建 email 登入碼**自動重登**（`AUTO_RELOGIN`，預設開）。
 
-看到以下訊息即全自動運作中：
+5. **驗證**：
+   ```powershell
+   npm test                                   # parser / token 遮蔽煙霧測試
+   node --use-system-ca test\verify-login.js  # Netflix 登入狀態是否有效
+   npm run imap                               # 前景試跑，看到「輪詢模式」或「IDLE 監聽中」即成功
+   ```
+   確認 OK 後 Ctrl+C 結束前景試跑；日後由開機捷徑背景啟動（或雙擊 `start-hidden.vbs` 立即背景啟動）。
+
+### 三層保險（部署完成後自動生效）
+
+| 層 | 機制 | 對應檔案 |
+|---|---|---|
+| 1 | Netflix session 過期 → watcher 內建 email 登入碼自動重登 | `src/netflix-login-auto.js`（`AUTO_RELOGIN=true`） |
+| 2 | 開機自啟 + 程序掛掉自動重啟（10 秒迴圈） | 啟動捷徑 → `start-hidden.vbs` → `start-bot.bat` |
+| 3 | 每 10 分鐘健康檢查：watcher 死了拉起、session ≥24h 主動重登 | 排程任務 `NetflixBotHealthcheck` → `healthcheck.ps1`（記錄在 `logs\healthcheck.log`） |
+
+### ⚠️ Windows 注意事項
+
+- **Kaspersky 等防毒攔截 TLS**：會以自簽憑證攔截 Node 對外連線（`self-signed certificate in certificate chain`）。所有 npm scripts 與 `start-bot.bat` 已內建 `--use-system-ca`（改用 Windows 憑證庫）；**手動跑 `node src\...` 時務必自己帶這個旗標**。
+- **Kaspersky 掃描長連線會殺 IMAP IDLE**：反覆 `Socket timeout`。因此預設 `WATCH_MODE=poll`（短連線輪詢，每 12 秒）。要近即時可在 Kaspersky 把 `node.exe` 設為信任應用程式（不掃網路流量）或排除 `imap.gmail.com`/`smtp.gmail.com` 後改 `WATCH_MODE=idle`（詳見 CLAUDE.md「環境地雷」）。
+- **同一信箱只能跑一個 watcher**：兩個程序會互搶 Gmail 連線、互寫 `data\state.json`，造成偵測延遲數小時。健康檢查已確保單實例，不要再手動多開。
+- **機密不進 git**：`.env` 與 `data\`（Netflix session）被 `.gitignore` 排除；換機遷移請走安全管道傳輸，外洩時撤銷應用程式密碼、改 Netflix 密碼。
+- **改 `src\*.js` 或 `.env` 後必須重啟 watcher** 才生效（工作管理員結束 `node.exe`，bat 迴圈 10 秒內自動重啟）。
+- **PowerShell 腳本編碼**：`setup.ps1` / `healthcheck.ps1` 為 UTF-8 **with BOM**（Windows PowerShell 5.1 中文相容）；編輯時請保留 BOM。
+- **完整停止**：先 `Unregister-ScheduledTask -TaskName NetflixBotHealthcheck -Confirm:$false`、刪「啟動」資料夾的 `NetflixHouseholdBot.lnk`，再結束 `node.exe`——只殺程序會被健康檢查拉回來。
+
+看到以下訊息即全自動運作中（poll 模式）：
 
 ```
-[imap] 已連線 imap.gmail.com (you@gmail.com)，INBOX 現有 123 封
-[imap] IDLE 監聽中，等待新信件...（Ctrl+C 結束）
+[imap] 短連線輪詢模式，每 12s 檢查一次 (you@gmail.com)
 ```
 
 ### 測試
@@ -89,23 +124,15 @@ CLICK_PAUSE_MAX_MS=1000
 
 > 想更保守可把延遲再拉長（例如 5000–12000）。延遲越長越像真人，但處理一封信的總時間也越久。
 
-### 開機自動啟動（已設定：啟動資料夾 + 隱藏視窗）
+### 日常維運（Windows）
 
-本專案已採用「啟動資料夾」方式（不需系統管理員權限），登入 Windows 時自動隱藏視窗啟動：
+啟動鏈（登入 Windows 後全自動，不需系統管理員權限）：
+「啟動」資料夾 `NetflixHouseholdBot.lnk` → `start-hidden.vbs`（隱藏視窗）→ `start-bot.bat`（`--use-system-ca` + 自動重啟迴圈）→ `src\imap-watch.js`。
 
-- `start-bot.bat`（專案根目錄）：用 `--use-system-ca` 啟動 watcher，含自動重啟迴圈，輸出寫入 `logs\bot.log`
-- `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\NetflixHouseholdBot.vbs`：登入時隱藏視窗執行上面的 bat
-
-**查看運作狀態**：開啟 `logs\bot.log`
-**手動啟動一次**：直接雙擊 `NetflixHouseholdBot.vbs`，或 `npm run imap`
-**停用開機自動啟動**：刪除啟動資料夾裡的 `NetflixHouseholdBot.vbs`
-**停止運作中的 watcher**：工作管理員結束 `node.exe`（或登出）
-
-> ⚠️ TLS 重點：本機 Kaspersky 防毒會掃描加密連線（攔截 TLS），Node 預設不信任其憑證，
-> 故啟動指令一律帶 `--use-system-ca` 讓 Node 改用 Windows 憑證庫。`npm run imap` 已內建此旗標。
-
-> 若要改用工作排程器且有系統管理員權限，亦可：
-> `schtasks /Create /TN "NetflixHouseholdBot" /SC ONLOGON /TR "wscript \"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\NetflixHouseholdBot.vbs\""`
+- **查看運作狀態**：`logs\bot.log`（watcher）、`logs\healthcheck.log`（健康檢查）
+- **手動啟動**：雙擊 `start-hidden.vbs`（背景），或 `npm run imap`（前景除錯）
+- **重啟**（改完 `src\*.js` / `.env` 後）：工作管理員結束 `node.exe`，bat 迴圈 10 秒內自動重啟
+- **完整停止**：見上方「Windows 注意事項」最後一條（要先解除健康檢查排程任務，否則會被拉回來）
 
 ---
 
@@ -145,7 +172,15 @@ gmail-netflix-household/
 │  ├─ gmail.js           # OAuth2、history.list、messages.get、maskUrl、狀態檔
 │  ├─ parser.js          # cheerio 解析候選 <a href>（兩種模式共用）
 │  ├─ browser.js         # Playwright 開啟連結 + 自動確認（兩種模式共用）
+│  ├─ netflix-login.js   # 一次性手動登入 Netflix，存 data/netflix-state.json
+│  ├─ netflix-login-auto.js # email 登入碼全自動重登（AUTO_RELOGIN / 健康檢查用）
 │  └─ auth.js            # 一次性 OAuth，取得 refresh token（Pub/Sub 模式）
+├─ setup.ps1             # 🪟 一鍵安裝（依賴 + Chromium + 自啟捷徑 + 健康檢查排程）
+├─ start-bot.bat         # 🪟 啟動器：--use-system-ca + 自動重啟迴圈 → logs\bot.log
+├─ start-hidden.vbs      # 🪟 隱藏視窗啟動 start-bot.bat（開機捷徑指向此檔）
+├─ healthcheck.ps1       # 🪟 健康檢查（排程任務每 10 分鐘）：拉起 watcher / 主動重登
+├─ healthcheck-hidden.vbs# 🪟 無視窗執行 healthcheck.ps1（排程任務指向此檔）
+├─ healthcheck.sh        # 🐧 Linux 版健康檢查（cron；Linux 常駐機用）
 ├─ test/smoke.js         # parser / 遮蔽 煙霧測試（npm test）
 └─ data/state.json       # 自動產生：lastHistoryId、已處理信件 key
 ```
