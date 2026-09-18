@@ -11,7 +11,7 @@
 const tls = require('tls');
 const { getSecret } = require('./secrets');
 
-function sendMail({ subject, body }) {
+function sendMail({ subject, body }, { connect = tls.connect, timeoutMs = 15000 } = {}) {
   const USER = process.env.IMAP_USER;
   const PASS = getSecret('IMAP_APP_PASSWORD').replace(/\s+/g, '');
   if (!USER || !PASS) return Promise.reject(new Error('缺少 IMAP_USER / IMAP_APP_PASSWORD'));
@@ -37,7 +37,17 @@ function sendMail({ subject, body }) {
   ];
 
   return new Promise((resolve, reject) => {
-    const socket = tls.connect({ host: 'smtp.gmail.com', port: 465, servername: 'smtp.gmail.com' });
+    const socket = connect({ host: 'smtp.gmail.com', port: 465, servername: 'smtp.gmail.com' });
+    let accepted = false;
+    let settled = false;
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      socket.destroy();
+      if (error) reject(error); else resolve();
+    };
+    const deadline = setTimeout(() => finish(new Error('SMTP delivery timeout')), timeoutMs);
     let i = 0;
     let buf = '';
     socket.setEncoding('utf8');
@@ -49,13 +59,14 @@ function sendMail({ subject, body }) {
       buf = '';
       const code = parseInt(last.slice(0, 3), 10);
       if (code >= 400) {
-        socket.end();
-        return reject(new Error('SMTP 錯誤: ' + last));
+        return finish(new Error('SMTP 錯誤: ' + last));
       }
+      if (i === 8 && code === 250) accepted = true;
+      if (code === 221) return finish(accepted ? null : new Error('SMTP closed before message acceptance'));
       if (i < COMMANDS.length) socket.write(COMMANDS[i++] + '\r\n');
     });
-    socket.on('error', reject);
-    socket.on('close', () => resolve());
+    socket.on('error', finish);
+    socket.on('close', () => finish(accepted ? null : new Error('SMTP disconnected before message acceptance')));
   });
 }
 

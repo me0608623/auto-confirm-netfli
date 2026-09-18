@@ -5,8 +5,10 @@ REM Restart the watcher after any exit.
 
 cd /d "%~dp0"
 if not exist logs mkdir logs
+REM Each launcher owns its log; an old process must not lock out a new launch.
+set "LOG=logs\supervisor-%RANDOM%-%RANDOM%.log"
 
-REM 解析 node：優先用 PATH 上的 node，找不到則退回預設安裝路徑
+REM Resolve Node from PATH or the standard installation directory.
 set "NODE=node"
 where node >nul 2>&1
 if errorlevel 1 (
@@ -14,8 +16,9 @@ if errorlevel 1 (
 )
 
 :loop
-echo [%date% %time%] starting watcher (NODE=%NODE%) >> logs\bot-supervisor-2.log
-"%NODE%" --use-system-ca src\imap-watch.js >> logs\bot-supervisor-2.log 2>&1
-echo [%date% %time%] watcher exited, restarting in 10s >> logs\bot-supervisor-2.log
-timeout /t 10 /nobreak >nul
+echo [%date% %time%] starting supervisor (NODE=%NODE%) >> "%LOG%"
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0start-service.ps1" -NodePath "%NODE%" >> "%LOG%" 2>&1
+if not errorlevel 1 exit /b 0
+echo [%date% %time%] supervisor exited, restarting in 3s >> "%LOG%"
+timeout /t 3 /nobreak >nul
 goto loop

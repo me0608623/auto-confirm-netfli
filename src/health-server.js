@@ -9,7 +9,15 @@ function createHealthServer({ queue, getState, ai, port = Number(process.env.HEA
   const safeJob = (job) => job ? ({ ...job, last_error: job.last_error ? String(job.last_error).slice(0, 500) : null }) : null;
   app.get(['/health', '/healthz'], (_req, res) => {
     const s = state();
-    res.set('Cache-Control', 'no-store').json({ ok: !s.lastError, pid: process.pid, uptimeSec: Math.round(process.uptime()), ...s, queue: queue.stats(), ai: ai.getCircuitState() });
+    const scanAgeMs = s.lastScanAt ? Date.now() - Date.parse(s.lastScanAt) : null;
+    const activeJobAgeMs = s.activeJob ? Date.now() - s.activeJob.startedAt : null;
+    const metrics = queue.metrics ? queue.metrics() : {};
+    const ok = !s.lastError && s.connected !== false && scanAgeMs !== null && scanAgeMs < 15000
+      && (activeJobAgeMs === null || activeJobAgeMs < 35000);
+    res.status(ok ? 200 : 503).set('Cache-Control', 'no-store').json({ ok,
+      attentionRequired: !!(metrics.needsReview || metrics.notificationFailures || s.lastNotificationError),
+      pid: process.pid, uptimeSec: Math.round(process.uptime()), ...s, scanAgeMs, activeJobAgeMs,
+      queue: queue.stats(), metrics, ai: ai.getCircuitState() });
   });
   app.get('/api/queue', (_req, res) => res.json({ stats: queue.stats() }));
   app.get('/api/dead-letter', (req, res) => res.json({ jobs: queue.listDeadLetters(req.query.limit) }));

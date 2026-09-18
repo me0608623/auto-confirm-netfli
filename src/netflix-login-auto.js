@@ -75,9 +75,14 @@ async function fetchLatestCodeSince(sinceMs) {
     auth: { user: IMAP_USER, pass: IMAP_PASS }, logger: false,
     socketTimeout: 30000,
   });
-  await client.connect();
-  const lock = await client.getMailboxLock('INBOX');
+  let connectionError;
+  client.on('error', error => { connectionError = error; });
+  const deadline = setTimeout(() => { try { client.close(); } catch {} }, 15000);
+  let lock;
   try {
+    await client.connect();
+    if (connectionError) throw connectionError;
+    lock = await client.getMailboxLock('INBOX');
     const since = new Date(sinceMs - 60 * 1000); // IMAP since 以日為粒度，放寬抓回，再用 date 精篩
     const uids = await client.search({ from: 'netflix', since }, { uid: true });
     if (!uids || !uids.length) return null;
@@ -95,8 +100,9 @@ async function fetchLatestCodeSince(sinceMs) {
     }
     return best ? best.code : null;
   } finally {
-    lock.release();
-    try { await client.logout(); } catch { try { await client.close(); } catch { /* ignore */ } }
+    clearTimeout(deadline);
+    if (lock) lock.release();
+    try { client.close(); } catch {}
   }
 }
 

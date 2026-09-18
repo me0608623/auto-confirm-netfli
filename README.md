@@ -1,19 +1,21 @@
 # Gmail 事件觸發 → Netflix Household 自動確認
 
-當 Gmail 收到新信時自動處理：IMAP 取得信件 → 驗證寄件者真偽 → 寫入 SQLite 持久化工作佇列 → 解析 Netflix Household 更新信中的候選 `<a href>` → 以 Playwright 開啟並自動點擊確認按鈕。預設使用短連線輪詢，亦可切換 IDLE。
+當 Gmail 收到新信時自動處理：IMAP 取得信件 → 原文與收信進度原子寫入 SQLite → 驗證寄件者（可設定停用）及連結規則 → Playwright → 確認頁面成功證據 → 獨立通知佇列。使用常駐連線、新信事件與每秒補掃，斷線自動重連。
+
+2026-09-19：可靠性與延遲改版，完整操作與限制見 [可靠性說明](docs/reliability.md)。5 秒是從 Gmail INTERNALDATE 到成功頁面的量測目標，不是外部服務的保證；未知結果不算成功。AI 只寫診斷建議。
 
 支援兩種觸發模式：
 
 | 模式 | 路徑 | 前置設定 | 維護 |
 |---|---|---|---|
-| **🟢 IMAP（推薦）** | Gmail IMAP 伺服器直連本機常駐腳本 | 應用程式密碼（約 3 分鐘） | 短連線輪詢；可切換 IDLE |
+| **🟢 IMAP（推薦）** | Gmail IMAP 伺服器直連本機常駐腳本 | 應用程式密碼（約 3 分鐘） | 常駐連線、每秒補掃、自動重連 |
 | Pub/Sub push（替代） | Gmail API `users.watch` → Pub/Sub → ngrok → 本機 webhook | GCP 專案/OAuth/topic/subscription/ngrok（約 30 分鐘） | watch 每 7 天續期、ngrok 常駐 |
 
 ---
 
 ## 🟢 IMAP 模式（推薦）— 快速開始
 
-完全本機、零雲端設定。預設每 12 秒建立短連線檢查新信；在沒有 TLS 攔截且網路穩定時，可用 `WATCH_MODE=idle` 改為 IMAP IDLE。
+完全本機、零雲端設定。`MAIL_BACKSTOP_MS=1000` 控制常駐連線補掃間隔。舊 `WATCH_MODE`、`POLL_INTERVAL_MS` 與人為等待設定不再用於此 IMAP 執行器。
 
 ### 設定步驟
 
@@ -43,9 +45,7 @@
 看到以下訊息即全自動運作中：
 
 ```
-[imap] 已連線 imap.gmail.com (you@gmail.com)，INBOX 現有 123 封
-[queue] SQLite 工作佇列已啟動 (.../data/queue.sqlite3)
-[imap] 短連線輪詢模式，每 12s 檢查一次 (you@gmail.com)
+[imap] persistent connection, events + 1s backstop; durable queue; target 5000ms
 ```
 
 ### 測試

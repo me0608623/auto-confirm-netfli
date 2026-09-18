@@ -12,7 +12,7 @@
     "watch:stop": "node src/watch.js --stop",
     "auth": "node src/auth.js",
     "credentials:migrate": "node src/credentials-migrate.js",
-    "test": "node test/smoke.js && node test/queue-sender.js && node test/ai-redaction.js"
+    "test": "node test/smoke.js && node test/queue-sender.js && node test/ai-redaction.js && node --test test/reliability.test.js"
   },
   "engines": {
     "node": ">=18"

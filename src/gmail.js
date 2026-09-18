@@ -7,7 +7,6 @@
 
 const path = require('path');
 const fs = require('fs');
-const { google } = require('googleapis');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
@@ -42,6 +41,7 @@ function maskUrl(rawUrl) {
 // OAuth2
 // ---------------------------------------------------------------------------
 function getOAuth2Client() {
+  const { google } = require('googleapis');
   const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, GOOGLE_REFRESH_TOKEN } =
     process.env;
 
@@ -62,6 +62,7 @@ function getOAuth2Client() {
 }
 
 function getGmail() {
+  const { google } = require('googleapis');
   return google.gmail({ version: 'v1', auth: getOAuth2Client() });
 }
 
