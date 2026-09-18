@@ -9,10 +9,11 @@
  */
 
 const tls = require('tls');
+const { getSecret } = require('./secrets');
 
 function sendMail({ subject, body }) {
   const USER = process.env.IMAP_USER;
-  const PASS = (process.env.IMAP_APP_PASSWORD || '').replace(/\s+/g, '');
+  const PASS = getSecret('IMAP_APP_PASSWORD').replace(/\s+/g, '');
   if (!USER || !PASS) return Promise.reject(new Error('缺少 IMAP_USER / IMAP_APP_PASSWORD'));
 
   // 主旨依 RFC 2047 以 UTF-8 base64 編碼，確保中文/數字標題正確

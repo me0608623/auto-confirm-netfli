@@ -29,6 +29,11 @@ const { findNetflixCandidates } = require('./parser');
 const { openAndConfirm, openAndGetOtp } = require('./browser');
 const { autoLogin } = require('./netflix-login-auto');
 const { sendMail } = require('./mailer');
+const { getSecret } = require('./secrets');
+const jobStore = require('./queue');
+const aiAdvisor = require('./ai-advisor');
+const { createHealthServer } = require('./health-server');
+const runtimeState = { lastScanAt: null, lastJobAt: null, lastError: null };
 
 // 登入過期時是否自動重登（email 登入碼，無人值守）。預設開。
 const AUTO_RELOGIN = String(process.env.AUTO_RELOGIN || 'true').toLowerCase() !== 'false';
@@ -58,7 +63,7 @@ const IMAP_PORT = Number(process.env.IMAP_PORT || 993);
 const BACKSTOP_MS = Number(process.env.BACKSTOP_MS || 20000);
 const IMAP_USER = process.env.IMAP_USER;
 // 應用程式密碼可能帶空格，去除後使用
-const IMAP_PASS = (process.env.IMAP_APP_PASSWORD || '').replace(/\s+/g, '');
+const IMAP_PASS = getSecret('IMAP_APP_PASSWORD').replace(/\s+/g, '');
 
 if (!IMAP_USER || !IMAP_PASS) {
   console.error('[imap] 缺少 IMAP_USER 或 IMAP_APP_PASSWORD，請設定 .env（見 README「IMAP IDLE 模式」）');
@@ -183,6 +188,7 @@ let scanning = false;
 async function scanNewMail(client, reason) {
   if (scanning) return; // 已有掃描進行中
   scanning = true;
+  runtimeState.lastScanAt = new Date().toISOString();
   try {
     const uidValidity = String(client.mailbox.uidValidity);
     let state = loadState();
@@ -248,12 +254,15 @@ async function scanNewMail(client, reason) {
       }
 
       found++;
-      toProcess.push({ dedupKey, source: msg.source, recv });
+      toProcess.push({ dedupKey, uid: msg.uid, uidValidity, source: msg.source, recv });
     }
 
     for (const item of toProcess) {
+      jobStore.enqueue({ id: item.dedupKey, uidValidity: item.uidValidity, uid: item.uid, receivedAt: item.recv, source: item.source });
       enqueue(() =>
         processMessage(item.dedupKey, item.source).then(() => {
+          runtimeState.lastJobAt = new Date().toISOString();
+          jobStore.complete(item.dedupKey, { completedAt: new Date().toISOString() });
           if (item.recv) {
             console.log(`[imap] ${item.dedupKey} 端到端耗時 ${Math.round((Date.now() - item.recv) / 1000)}s（信件抵達 → 處理完成）`);
           }
@@ -279,16 +288,8 @@ async function scanNewMail(client, reason) {
 // timeout、甚至卡死；短連線每次只活 2-3 秒，來不及被殺，遠比 IDLE 穩定。
 // processMessage（Playwright/SMTP）不依賴此 IMAP 連線，掃完即可斷線。
 // ---------------------------------------------------------------------------
-const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 12000);
+const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 3000);
 const POLL_TIMEOUT_MS = Number(process.env.POLL_TIMEOUT_MS || 45000);
-
-function withTimeout(promise, ms, label) {
-  let t;
-  const timeout = new Promise((_, reject) => {
-    t = setTimeout(() => reject(new Error(`${label} 逾時 ${ms}ms`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(t));
-}
 
 async function pollOnce() {
   const client = new ImapFlow({
@@ -299,15 +300,29 @@ async function pollOnce() {
     logger: false,
     socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT_MS || 30000),
   });
+  let connectionError = null;
+  let timedOut = false;
+  client.on('error', (error) => { connectionError = error; });
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    try { client.close(); } catch {}
+  }, POLL_TIMEOUT_MS);
   scanning = false; // 每輪獨立，重置旗標
-  await client.connect();
-  const lock = await client.getMailboxLock('INBOX');
+  let lock = null;
   try {
+    await client.connect();
+    if (timedOut) throw new Error(`輪詢逾時 ${POLL_TIMEOUT_MS}ms`);
+    lock = await client.getMailboxLock('INBOX');
     await scanNewMail(client, '輪詢');
   } finally {
-    lock.release();
+    clearTimeout(timeout);
+    if (lock) lock.release();
     try { await client.logout(); } catch { try { await client.close(); } catch { /* ignore */ } }
+    // ImapFlow 的 ENABLE/AUTH command 可能在 close/logout 後才發出延遲 error；
+    // 不要移除 listener，否則晚到的 EventEmitter error 會再次終止 Node。
   }
+  if (connectionError) throw connectionError;
+  if (timedOut) throw new Error(`輪詢逾時 ${POLL_TIMEOUT_MS}ms`);
 }
 
 async function runPollLoop() {
@@ -315,7 +330,7 @@ async function runPollLoop() {
   let firstError = true;
   for (;;) {
     try {
-      await withTimeout(pollOnce(), POLL_TIMEOUT_MS, '輪詢');
+      await pollOnce();
       firstError = true;
     } catch (err) {
       if (isAuthError(err)) exitOnAuth();
@@ -420,6 +435,23 @@ function exitOnAuth() {
 //        WATCH_MODE=idle（近即時，適合乾淨/網路穩的常駐機）
 // ---------------------------------------------------------------------------
 const WATCH_MODE = (process.env.WATCH_MODE || 'poll').toLowerCase();
+let serviceOwner;
+let healthServer;
+try {
+  serviceOwner = jobStore.acquireServiceLock();
+  const heartbeat = setInterval(() => {
+    if (!jobStore.renewServiceLock(serviceOwner)) process.exit(1);
+  }, Number(process.env.SERVICE_LOCK_HEARTBEAT_MS || 30000));
+  heartbeat.unref();
+  const release = () => { try { jobStore.releaseServiceLock(serviceOwner); } catch {} try { if (healthServer) healthServer.close(); } catch {} };
+  process.once('SIGINT', release);
+  process.once('SIGTERM', release);
+  healthServer = createHealthServer({ queue: jobStore, ai: aiAdvisor, getState: () => runtimeState });
+  console.log(`[health] http://127.0.0.1:${healthServer.port()}/health`);
+} catch (error) {
+  console.error('[queue] 無法啟動：', error.message);
+  process.exit(1);
+}
 if (WATCH_MODE === 'idle') {
   runIdleLoop();
 } else {

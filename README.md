@@ -1,19 +1,19 @@
 # Gmail 事件觸發 → Netflix Household 自動確認
 
-當 Gmail 收到新信時自動觸發（**事件觸發，無定時 polling**）：取信 HTML → 解析 Netflix Household 更新信中的候選 `<a href>` → 以 Playwright 開啟並自動點擊確認按鈕。
+當 Gmail 收到新信時自動處理：IMAP 取得信件 → 驗證寄件者真偽 → 寫入 SQLite 持久化工作佇列 → 解析 Netflix Household 更新信中的候選 `<a href>` → 以 Playwright 開啟並自動點擊確認按鈕。預設使用短連線輪詢，亦可切換 IDLE。
 
 支援兩種觸發模式：
 
 | 模式 | 路徑 | 前置設定 | 維護 |
 |---|---|---|---|
-| **🟢 IMAP IDLE（推薦）** | Gmail IMAP 伺服器直連本機常駐腳本 | 應用程式密碼（約 3 分鐘） | 無，斷線自動重連 |
+| **🟢 IMAP（推薦）** | Gmail IMAP 伺服器直連本機常駐腳本 | 應用程式密碼（約 3 分鐘） | 短連線輪詢；可切換 IDLE |
 | Pub/Sub push（替代） | Gmail API `users.watch` → Pub/Sub → ngrok → 本機 webhook | GCP 專案/OAuth/topic/subscription/ngrok（約 30 分鐘） | watch 每 7 天續期、ngrok 常駐 |
 
 ---
 
-## 🟢 IMAP IDLE 模式（推薦）— 快速開始
+## 🟢 IMAP 模式（推薦）— 快速開始
 
-完全本機、零雲端設定。Gmail IMAP 伺服器透過 IDLE 主動推送新信事件（非 polling）。
+完全本機、零雲端設定。預設每 12 秒建立短連線檢查新信；在沒有 TLS 攔截且網路穩定時，可用 `WATCH_MODE=idle` 改為 IMAP IDLE。
 
 ### 設定步驟
 
@@ -44,7 +44,8 @@
 
 ```
 [imap] 已連線 imap.gmail.com (you@gmail.com)，INBOX 現有 123 封
-[imap] IDLE 監聽中，等待新信件...（Ctrl+C 結束）
+[queue] SQLite 工作佇列已啟動 (.../data/queue.sqlite3)
+[imap] 短連線輪詢模式，每 12s 檢查一次 (you@gmail.com)
 ```
 
 ### 測試
@@ -65,7 +66,7 @@
 | **一** household-confirm | 「更新主要位置 / 同戶裝置」 | 多步驟點「確認更新」（含跳轉頁，最多 4 步） | 完成後回寄自己一封通知信，標題「自動腳本已經協助更新同戶裝置確認」（登入過期/找不到按鈕會用不同標題） |
 | **二** travel-otp | 「取得存取碼 / 暫時存取碼」 | 開連結讀取頁面 OTP 代碼 | 以**代碼為標題**回寄自己 |
 
-兩種狀況共用同一條 IMAP IDLE 觸發鏈路；皆需先 `npm run netflix-login` 取得登入狀態。
+兩種狀況共用同一條 IMAP 處理鏈路；皆需先 `npm run netflix-login` 取得登入狀態。只有通過寄件者白名單與 Gmail SPF/DKIM/DMARC 驗證的信件才會進入工作佇列。
 
 ### 擬真延遲（降低被判定為機器人）
 
@@ -120,6 +121,33 @@ CLICK_PAUSE_MAX_MS=1000
 - 🔒 所有 log 經 `maskUrl()` 遮蔽，**絕不輸出完整 `nftoken`**
 - 🛑 候選 Netflix 連結**不是剛好 1 個**時立即停止，不做任何點擊
 - ✅ 第二頁出現 `Confirm Update` / `Confirm` / `確認` / `更新` 按鈕時自動點擊
+- ✅ Gmail `Authentication-Results` 預設要求 SPF、DKIM、DMARC 均為 pass
+- ✅ 信件工作以 SQLite 加密保存，瀏覽器執行失敗可重試，完成前不會標記成功
+- ✅ SQLite 服務鎖避免同一台電腦同時啟動多個 watcher
+- ✅ AI 診斷預設關閉；即使開啟，也只收到脫敏事件，不能授權點擊或修改規則
+- ✅ AI 與主佇列解耦：逾時或服務故障不會卡住工作，連續失敗會熔斷；回應必須符合 JSON advisory schema
+- ✅ Windows 憑證優先使用 DPAPI 加密檔，不把 IMAP 密碼或 AI key 送進佇列
+- ✅ dead-letter 可由本機 `/review` 人工重試或標記已審核，AI 不會直接執行建議
+
+### SQLite 工作佇列與 AI 診斷
+
+`data/queue.sqlite3` 保存待處理、完成、失敗及 dead-letter 工作。信件原文使用 AES-256-GCM 加密；建議在 `.env` 設定獨立的 `QUEUE_ENCRYPTION_KEY`，未設定時會由 IMAP 應用程式密碼衍生。
+
+寄件者白名單與驗證可由下列設定調整。若設定 `SENDER_VERIFICATION_ENABLED=false`，任何寄件者都會進入後續解析，風險較高；仍會保留 HTTPS、Netflix 網域／路徑、唯一候選與 Playwright 元素定位等規則。
+
+```ini
+REQUIRE_EMAIL_AUTH=true
+SENDER_VERIFICATION_ENABLED=true
+ALLOWED_SENDER_DOMAINS=account.netflix.com
+ALLOWED_SENDER_ADDRESSES=
+JOB_MAX_ATTEMPTS=5
+```
+
+低延遲模式已將 IMAP 輪詢設為 5 秒、佇列輪詢 250ms，並縮短瀏覽器等待；正常網路下目標為收信後約 5–10 秒開始驗證，但 Gmail、DNS、Netflix 回應時間可能使實際時間更長。
+
+AI 僅用於錯誤分類、Netflix 信件版型變更建議與狀態摘要。若要接入受控的 AI endpoint，需明確設定 `AI_ENABLED=true` 和 `AI_ENDPOINT`；AI 回應永遠只會寫入診斷資料，不會直接呼叫 Playwright。
+
+首次在 Windows 部署後，執行 `npm run credentials:migrate` 將 `.env` 中的 `IMAP_APP_PASSWORD` 與 `AI_API_KEY` 保存至目前使用者的 DPAPI 憑證檔；程式會優先讀取 DPAPI。健康檢查與人工審核介面只綁定 `127.0.0.1`：`http://127.0.0.1:3001/health`、`/api/queue`、`/api/dead-letter`、`/review`。
 
 ## 候選連結條件（全部須符合）
 

@@ -28,6 +28,7 @@ const fs = require('fs');
 const { chromium } = require('playwright');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
+const { getSecret } = require('./secrets');
 
 const STATE_FILE = path.join(__dirname, '..', 'data', 'netflix-state.json');
 const LOGIN_URL = 'https://www.netflix.com/login';
@@ -36,7 +37,7 @@ const EMAIL = process.env.NETFLIX_EMAIL || process.env.IMAP_USER;
 const IMAP_HOST = process.env.IMAP_HOST || 'imap.gmail.com';
 const IMAP_PORT = Number(process.env.IMAP_PORT || 993);
 const IMAP_USER = process.env.IMAP_USER;
-const IMAP_PASS = (process.env.IMAP_APP_PASSWORD || '').replace(/\s+/g, '');
+const IMAP_PASS = getSecret('IMAP_APP_PASSWORD').replace(/\s+/g, '');
 
 const HEADLESS_DEFAULT = String(process.env.HEADLESS_LOGIN || 'false').toLowerCase() === 'true';
 const EMAIL_RETRY_MAX = Number(process.env.LOGIN_EMAIL_RETRY || 5);
@@ -107,7 +108,7 @@ async function waitForCode(sinceMs) {
     try {
       const code = await fetchLatestCodeSince(sinceMs);
       if (code) {
-        console.log(`[auto-login] ✅ 已從信箱取得登入碼：${code}`);
+        console.log(`[auto-login] ✅ 已從信箱取得登入碼：${String(code).slice(0, 2)}**`);
         return code;
       }
     } catch (e) {

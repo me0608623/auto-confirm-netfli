@@ -88,7 +88,7 @@ async function openAndConfirm(candidateUrl) {
     await page.goto(candidateUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
     // Netflix 頁面持續打 beacon，networkidle 常等好幾十秒才逾時；短等即可，
     // 後面的 waitFor(confirmButton) 才是真正的就緒判斷
-    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: Number(process.env.BROWSER_NETWORK_IDLE_TIMEOUT_MS || 1500) }).catch(() => {});
     console.log(`[browser] 已載入: ${maskUrl(page.url())}`);
 
     // 被導向登入頁 = 登入狀態不存在或已過期，無法確認
@@ -138,18 +138,22 @@ async function openAndConfirm(candidateUrl) {
       console.log(`[browser] 第 ${step + 1} 步：找到按鈕 "${label}"，自動點擊`);
       await confirmButton.click(); // Playwright 元素點擊，非座標點擊
       clickCount++;
-      await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+      await page.waitForLoadState('networkidle', { timeout: Number(process.env.BROWSER_NETWORK_IDLE_TIMEOUT_MS || 1500) }).catch(() => {});
       console.log(`[browser] 點擊後頁面: ${maskUrl(page.url())}`);
       await maybeShot(page, `household-step${step + 1}-after.png`);
 
       // 若網址未變且按鈕已消失，下一輪 waitFor 會逾時自然結束
       if (page.url() === urlBefore) {
-        await page.waitForTimeout(1500); // 給 SPA 轉場一點時間
+        await page.waitForTimeout(Number(process.env.SPA_TRANSITION_WAIT_MS || 400)); // 給 SPA 轉場一點時間
       }
     }
 
-    console.log(`[browser] 確認流程完成，共點擊 ${clickCount} 次`);
-    return { clicked: clickCount > 0, clickCount, finalUrl: maskUrl(page.url()) };
+    const finalUrl = page.url();
+    const finalBody = await page.locator('body').innerText().catch(() => '');
+    const pageHealthy = clickCount > 0 && /^https:\/\/(www\.)?netflix\.com\//i.test(finalUrl)
+      && !/something went wrong|unable|try again|錯誤|失敗|無法/i.test(finalBody);
+    console.log(`[browser] 確認流程完成，共點擊 ${clickCount} 次，頁面狀態=${pageHealthy ? 'healthy' : '需人工確認'}`);
+    return { clicked: clickCount > 0, clickCount, pageHealthy, finalUrl: maskUrl(finalUrl) };
   } finally {
     await browser.close();
   }
@@ -185,8 +189,13 @@ async function openAndGetOtp(candidateUrl) {
       .locator('[data-uia="travel-verification-otp"], .challenge-code')
       .first();
     await otpLocator.waitFor({ state: 'visible', timeout: 20000 });
-    const code = (await otpLocator.innerText()).trim();
-    console.log(`[browser] 取得 OTP 代碼: ${code}`);
+    const rawCode = (await otpLocator.innerText()).trim();
+    const code = rawCode.replace(/\s+/g, '');
+    if (!/^\d{4,8}$/.test(code)) {
+      console.warn('[browser] OTP 內容不是預期的 4–8 位數字，拒絕寄出');
+      return { code: null, invalidCode: true, finalUrl: maskUrl(page.url()) };
+    }
+    console.log(`[browser] 取得 OTP 代碼：${code.slice(0, 2)}**`);
     return { code, finalUrl: maskUrl(page.url()) };
   } finally {
     await browser.close();

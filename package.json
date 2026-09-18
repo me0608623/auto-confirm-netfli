@@ -1,7 +1,7 @@
 {
   "name": "gmail-netflix-household",
   "version": "1.0.0",
-  "description": "Gmail users.watch + Pub/Sub push 事件觸發，解析 Netflix Household 更新信並以 Playwright 確認（無 polling、無 XPath、無座標點擊）",
+  "description": "Gmail IMAP 收信、寄件者驗證、SQLite 持久化工作佇列與 Playwright Netflix 確認（AI 僅作脫敏診斷）",
   "main": "src/server.js",
   "scripts": {
     "imap": "node --use-system-ca src/imap-watch.js",
@@ -11,12 +11,14 @@
     "watch": "node src/watch.js",
     "watch:stop": "node src/watch.js --stop",
     "auth": "node src/auth.js",
-    "test": "node test/smoke.js"
+    "credentials:migrate": "node src/credentials-migrate.js",
+    "test": "node test/smoke.js && node test/queue-sender.js && node test/ai-redaction.js"
   },
   "engines": {
     "node": ">=18"
   },
   "dependencies": {
+    "better-sqlite3": "^11.10.0",
     "cheerio": "^1.0.0",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
