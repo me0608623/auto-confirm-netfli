@@ -16,6 +16,7 @@ const root = path.resolve(__dirname, '..');
 const baseline = '173cd74';
 const current = 'bf92759';
 const gitSource = (ref, file) => execFileSync('git', ['show', `${ref}:${file}`], { cwd: root, encoding: 'utf8' });
+const sourceFor = (ref, file) => ref === 'working' ? fs.readFileSync(path.join(root, file), 'utf8') : gitSource(ref, file);
 
 function loadSource(source, filename, dependencies, env = {}) {
   const module = { exports: {} };
@@ -77,7 +78,7 @@ async function runBrowser(ref, html) {
       } });
     },
   };
-  const source = gitSource(ref, 'src/browser.js');
+  const source = sourceFor(ref, 'src/browser.js');
   const browser = loadSource(source, `${ref}/browser.js`, {
     path, fs: { existsSync: () => false },
     playwright: { chromium: { launch: async () => facade } },
@@ -194,20 +195,31 @@ test('startup configuration mismatch: helper honors CREDENTIAL_DIR, preloader do
   assert.doesNotMatch(launcher, /\$env:CREDENTIAL_DIR/);
 });
 
-function runStartup({ corrupt = false, custom = false } = {}) {
+function runStartup({ corrupt = false, custom = false, ref = current, missing = null, envDirectory = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'netflix-startup-isolation-'));
   try {
     fs.mkdirSync(path.join(temp, 'src'));
     fs.mkdirSync(path.join(temp, 'data', 'credentials'), { recursive: true });
-    fs.writeFileSync(path.join(temp, 'start-service.ps1'), gitSource(current, 'start-service.ps1'), 'utf8');
+    fs.writeFileSync(path.join(temp, 'start-service.ps1'), sourceFor(ref, 'start-service.ps1'), 'utf8');
+    if (ref === 'working') {
+      const { REQUIRED } = require('../src/startup-config');
+      for (const file of REQUIRED) if (file !== missing) fs.writeFileSync(path.join(temp, file), '// isolated placeholder');
+      fs.copyFileSync(path.join(root, 'src', 'startup-config.js'), path.join(temp, 'src', 'startup-config.js'));
+    }
     // Replace the child, not the launcher's behavior. This probe never starts a service.
     fs.copyFileSync(path.join(__dirname, 'fixtures', 'startup-probe.js'), path.join(temp, 'src', 'supervisor.js'));
     const env = Object.fromEntries(['SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'ComSpec', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']
       .filter(name => process.env[name]).map(name => [name, process.env[name]]));
+    env.NODE_PATH = path.join(root, 'node_modules');
+    env.IMAP_USER = 'synthetic@example.invalid';
     if (custom) {
       env.CREDENTIAL_DIR = path.join(temp, 'custom-credentials');
       fs.mkdirSync(env.CREDENTIAL_DIR);
       fs.writeFileSync(path.join(env.CREDENTIAL_DIR, 'imap-app-password.dpapi'), 'INVALID-SYNTHETIC');
+      if (envDirectory) {
+        fs.writeFileSync(path.join(temp, '.env'), 'CREDENTIAL_DIR=custom-credentials\n');
+        delete env.CREDENTIAL_DIR;
+      }
     } else env.IMAP_APP_PASSWORD = 'SYNTHETIC-NOT-A-REAL-PASSWORD';
     if (corrupt) fs.writeFileSync(path.join(temp, 'data', 'credentials', 'imap-app-password.dpapi'), 'INVALID-SYNTHETIC');
     // Match existing BAT invocation, including process-scoped script policy.
@@ -216,7 +228,10 @@ function runStartup({ corrupt = false, custom = false } = {}) {
       '-File', path.join(temp, 'start-service.ps1'), '-NodePath', process.execPath],
     { env, encoding: 'utf8', windowsHide: true, timeout: 10000 });
     if (child.error) throw child.error;
-    return { status: child.status, error: child.stderr, probe: child.status === 0 ? JSON.parse(child.stdout.trim()) : null };
+    const statusPath = path.join(temp, 'logs', 'startup-status.json');
+    return { status: child.status, error: child.stderr,
+      startupStatus: fs.existsSync(statusPath) ? JSON.parse(fs.readFileSync(statusPath, 'utf8')) : null,
+      probe: child.status === 0 ? JSON.parse(child.stdout.trim().split(/\r?\n/).at(-1)) : null };
   } finally {
     assert.equal(path.dirname(fs.realpathSync(temp)), fs.realpathSync(os.tmpdir()));
     startupTempDirectories.push(temp);
@@ -247,6 +262,68 @@ test('isolated Windows launcher ignores custom credential directory yet declares
     assert.equal(result.probe.preloaded, true);
     assert.equal(result.probe.secretPresent, false);
   });
+
+for (const label of ['確認更新', '確認更新 Netflix 同戶裝置', 'Confirm Update Your Netflix Household']) {
+  test(`FIXED: explicit button alias completes: ${label}`, async () => {
+    const result = await runBrowser('working', oneButton(label));
+    assert.equal(result.clicks, 1);
+    assert.equal(result.result.verified, true);
+  });
+}
+test('FIXED: hidden old button does not block a different second step', async () => {
+  const result = await runBrowser('working', `<main><button onclick="recordSyntheticClick();this.hidden=true;document.getElementById('second').hidden=false">確認更新</button>
+    <button id="second" hidden onclick="recordSyntheticClick();this.remove();document.querySelector('main').append('${success}')">確認</button></main>`);
+  assert.equal(result.clicks, 2);
+  assert.equal(result.result.verified, true);
+});
+test('FIXED: the same DOM node can represent a changed semantic step', async () => {
+  const result = await runBrowser('working', `<button onclick="recordSyntheticClick();if(this.dataset.step){this.remove();document.body.append('${success}')}else{this.dataset.step='2';this.textContent='確認'}">確認更新</button>`);
+  assert.equal(result.clicks, 2);
+  assert.equal(result.result.verified, true);
+});
+test('FIXED: a replaced node with an unchanged semantic step is not clicked twice', async () => {
+  const result = await runBrowser('working', `<button onclick="recordSyntheticClick();this.outerHTML=this.outerHTML">確認更新</button>`);
+  assert.equal(result.clicks, 1);
+  assert.equal(result.timeout, true);
+});
+test('FIXED: multiple visible confirmation buttons require review without clicks', async () => {
+  const result = await runBrowser('working', '<button>確認更新</button><button>確認</button>');
+  assert.equal(result.clicks, 0);
+  assert.equal(result.result.reason, 'ambiguous-confirmation-buttons');
+});
+test('FIXED: helpful unable-to text does not override a positive success sentence', async () => {
+  const result = await runBrowser('working', `${success}. If you are unable to watch on another device, see Help.`);
+  assert.equal(result.result.verified, true);
+});
+test('FIXED: conflicting evidence is not treated as successful verification', async () => {
+  const result = await runBrowser('working', `${success}. Something went wrong.`);
+  assert.equal(result.result.verified, false);
+  assert.equal(result.result.reason, 'conflicting-page-evidence');
+});
+test('FIXED: negated success and payment updates never count as verification', async () => {
+  const result = await runBrowser('working', '<p>Your Netflix Household has not been updated.</p><button>確認更新付款方式</button>');
+  assert.equal(result.clicks, 0);
+  assert.equal(result.timeout, true);
+});
+test('FIXED: Windows preflight launches the harmless probe', { skip: process.platform !== 'win32' }, () => {
+  const result = runStartup({ ref: 'working' });
+  assert.equal(result.status, 0, result.error);
+  assert.equal(result.probe.secretPresent, true);
+});
+for (const envDirectory of [false, true]) test(`FIXED: custom credential directory is honored (dotenv=${envDirectory})`,
+  { skip: process.platform !== 'win32' }, () => {
+    const result = runStartup({ ref: 'working', custom: true, envDirectory });
+    assert.equal(result.status, 78);
+    assert.equal(result.startupStatus.phase, 'blocked');
+    assert.equal(result.startupStatus.reason, 'credential-unreadable: IMAP_APP_PASSWORD');
+    assert.doesNotMatch(result.error, /INVALID-SYNTHETIC/);
+  });
+test('FIXED: missing entry is reported before launching any worker', { skip: process.platform !== 'win32' }, () => {
+  const result = runStartup({ ref: 'working', missing: 'src/imap-watch.js' });
+  assert.equal(result.status, 78);
+  assert.equal(result.startupStatus.phase, 'blocked');
+  assert.match(result.startupStatus.reason, /src\/imap-watch.js/);
+});
 
 after(async () => {
   if (engine) await engine.close();

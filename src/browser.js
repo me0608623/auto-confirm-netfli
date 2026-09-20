@@ -8,10 +8,17 @@ const { isCandidateUrl } = require('./parser');
 const { withDeadline } = require('./deadline');
 
 const STATE = path.join(__dirname, '..', 'data', 'netflix-state.json');
-const CONFIRM = /^(confirm update|confirm|確認更新|確認|更新|yes,\s*this was me|是，這是我本人)$/i;
+// Explicit aliases only: never match arbitrary account/payment "update" buttons.
+const CONFIRM = /^(confirm(?: update(?: (?:your )?netflix household)?)?|確認更新(?:\s*(?:Netflix\s*)?同戶裝置)?|確認|更新|yes,\s*this was me|是，這是我本人)$/i;
 // A click or HTTP 200 is insufficient: require positive confirmation text.
-const SUCCESS = /(?:your\s+)?netflix household (?:has been|is now) updated|you(?:'ve| have) (?:successfully )?(?:updated|confirmed) your netflix household|(?:已成功更新|已更新|更新成功|已確認)[\s\S]{0,30}(?:Netflix\s*)?同戶裝置|(?:Netflix\s*)?同戶裝置[\s\S]{0,30}(?:已更新|更新成功|已確認)/i;
-const FAILURE = /something went wrong|unable to|try again|link (?:has )?expired|連結已過期|發生錯誤|更新失敗|無法更新|請稍後再試/i;
+const SUCCESS = /^(?:(?:your\s+)?netflix household (?:has been|is now|was) updated|you(?:'ve| have) (?:successfully )?(?:updated|confirmed) your netflix household|(?:已成功更新|已更新|已確認)(?:您的|你的)?\s*(?:Netflix\s*)?同戶裝置|(?:您的|你的)?\s*(?:Netflix\s*)?同戶裝置(?:已成功更新|已更新|更新成功|已確認))$/i;
+const FAILURE = /^(?:something went wrong|(?:this |the |your )?link (?:has )?expired|(?:we (?:are |were )?)?unable to (?:update|confirm)(?: your)? netflix household|(?:此|這個)?連結已過期|發生錯誤|更新失敗|無法更新(?:\s*Netflix\s*同戶裝置)?)$/i;
+function classifyEvidence(text) {
+  const sentences = String(text).split(/[\r\n.!?。！？]+/).map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const success = sentences.some(s => SUCCESS.test(s));
+  const failure = sentences.some(s => FAILURE.test(s));
+  return { success, failure };
+}
 let browserPromise;
 
 async function warmBrowser() {
@@ -63,20 +70,33 @@ async function withPage(url, operation, options = {}) {
 
 async function confirmPage(page, { onAction = () => {} } = {}) {
   let clickCount = 0;
-  let previousButton = null;
+  const attemptedSteps = new Set();
   for (;;) {
     const finalUrl = maskUrl(page.url());
     if (!allowedPage(page.url())) throw new Error('Unexpected verification destination');
     if (/\/login(?:[/?]|$)/i.test(page.url())) return { verified: false, needLogin: true, clickCount, finalUrl };
-    const body = await page.locator('body').innerText();
-    if (FAILURE.test(body)) return { verified: false, status: 'needs_review', reason: 'page-error-or-expired-link', clickCount, finalUrl };
-    if (SUCCESS.test(body)) return { verified: true, clicked: clickCount > 0, clickCount, pageHealthy: true, finalUrl, verifiedAt: Date.now() };
+    const main = page.getByRole('main').first();
+    const region = await main.isVisible() ? main : page.locator('body');
+    const evidence = classifyEvidence(await region.innerText());
+    if (evidence.failure) return { verified: false, status: 'needs_review',
+      reason: evidence.success ? 'conflicting-page-evidence' : 'page-error-or-expired-link', clickCount, finalUrl };
+    if (evidence.success) return { verified: true, clicked: clickCount > 0, clickCount, pageHealthy: true, finalUrl, verifiedAt: Date.now() };
     if (clickCount >= 4) return { verified: false, status: 'needs_review', reason: 'confirmation-step-limit', clickCount, finalUrl };
-    const button = page.getByRole('button', { name: CONFIRM }).first();
-    if (await button.isVisible() && await button.isEnabled()) {
-      const same = previousButton && await previousButton.evaluate(element => element.isConnected).catch(() => false);
-      if (!same) {
-        previousButton = await button.elementHandle();
+    const buttons = region.getByRole('button', { name: CONFIRM });
+    const visible = [];
+    for (const button of await buttons.all()) {
+      if (await button.isVisible() && await button.isEnabled()) visible.push(button);
+    }
+    if (visible.length > 1) return { verified: false, status: 'needs_review', reason: 'ambiguous-confirmation-buttons', clickCount, finalUrl };
+    if (visible.length === 1) {
+      const button = visible[0];
+      const label = ((await button.getAttribute('aria-label')) || await button.innerText()).replace(/\s+/g, ' ').trim().toLowerCase();
+      // Require a semantic step change, not just a replacement DOM node. This also
+      // prevents React rerenders from causing the same action to be clicked twice.
+      const headings = await region.locator('h1:visible,h2:visible,[role="heading"]:visible').allTextContents();
+      const step = JSON.stringify([page.url(), label, headings.map(s => s.replace(/\s+/g, ' ').trim())]);
+      if (!attemptedSteps.has(step)) {
+        attemptedSteps.add(step);
         onAction();
         await button.click({ noWaitAfter: true });
         clickCount++;
@@ -101,4 +121,4 @@ function openAndGetOtp(url, options = {}) {
   }, options);
 }
 
-module.exports = { openAndConfirm, openAndGetOtp, warmBrowser, closeBrowser, confirmPage };
+module.exports = { openAndConfirm, openAndGetOtp, warmBrowser, closeBrowser, confirmPage, classifyEvidence };

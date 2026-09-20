@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { spawnSync } = require('child_process');
 const ROOT = path.join(__dirname, '..');
-const STORE_DIR = path.resolve(process.env.CREDENTIAL_DIR || path.join(ROOT, 'data', 'credentials'));
+const STORE_DIR = path.resolve(ROOT, process.env.CREDENTIAL_DIR || path.join('data', 'credentials'));
 const cache = new Map();
 function fileFor(name) { if (!/^[A-Z0-9_]+$/.test(name)) throw new Error(`不安全的憑證名稱: ${name}`); return path.join(STORE_DIR, `${name.toLowerCase().replace(/_/g, '-')}.dpapi`); }
 function ps(script, input) { const r = spawnSync('powershell.exe', ['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',script], { input: `${String(input)}\n`, encoding:'utf8', windowsHide:true, timeout: 8000 }); if (r.error) throw new Error(`Credential helper failed: ${r.error.code || 'unknown'}`); if (r.status !== 0) throw new Error('DPAPI credential operation failed'); return String(r.stdout || '').trim(); }

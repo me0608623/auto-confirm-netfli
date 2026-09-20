@@ -18,7 +18,13 @@ if errorlevel 1 (
 :loop
 echo [%date% %time%] starting supervisor (NODE=%NODE%) >> "%LOG%"
 powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0start-service.ps1" -NodePath "%NODE%" >> "%LOG%" 2>&1
+if errorlevel 78 goto blocked
 if not errorlevel 1 exit /b 0
 echo [%date% %time%] supervisor exited, restarting in 3s >> "%LOG%"
-timeout /t 3 /nobreak >nul
+powershell.exe -NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 3"
+goto loop
+
+:blocked
+echo [%date% %time%] FATAL startup blocked; check logs\startup-status.json. Retry in 60s; manual repair may be required. >> "%LOG%"
+powershell.exe -NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"
 goto loop
