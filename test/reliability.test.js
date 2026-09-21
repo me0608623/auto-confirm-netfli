@@ -20,6 +20,7 @@ const store = require('../src/queue');
 const { runConnection } = require('../src/imap-connection');
 const { createWorker } = require('../src/job-worker');
 const { createMessageHandler } = require('../src/message-handler');
+const { reasonZh, errorZh, timingFor, renderNotification } = require('../src/result-message');
 const browser = require('../src/browser');
 const { sendMail } = require('../src/mailer');
 const { supervise } = require('../src/supervisor');
@@ -173,6 +174,68 @@ test('unrecognized mail remains visible for review, not falsely completed', asyn
   const result = await handle({ id: 'unknown', source: 'Subject: Netflix household update\r\nContent-Type: text/html\r\n\r\n<p>new unknown template</p>' });
   assert.equal(result.status, 'needs_review');
   assert.equal(result.verified, false);
+});
+
+test('informational Netflix title alerts are skipped without a false review alert', async () => {
+  const handle = createMessageHandler();
+  const result = await handle({ id: 'informational', source: [
+    'From: Netflix <info@members.netflix.com>',
+    'Subject: Netflix title notification',
+    'Content-Type: text/plain; charset=utf-8', '',
+    '提醒您：現在可以開始觀賞了 https://www.netflix.com/watch/81042820',
+  ].join('\r\n') });
+  assert.equal(result.status, 'skipped');
+  assert.equal(result.reason, 'informational-netflix-message');
+  assert.equal(result.notification, undefined);
+});
+
+test('unknown verification-like mail still reports a clear Traditional Chinese reason', async () => {
+  const item = job('Subject: Netflix household update\r\nContent-Type: text/html\r\n\r\n<p>new unknown template</p>');
+  item.receivedAt = Date.now()-1200;
+  store.enqueue(item);
+  const worker = createWorker({ store, state: {}, processJob: createMessageHandler() });
+  await worker.wake(); await worker.stop();
+  const row = store.getJob(item.id);
+  assert.equal(row.status, 'needs_review');
+  const mail = store.nextNotification();
+  assert.equal(mail.id, item.id);
+  assert.match(mail.payload.body, /錯誤原因：信件看起來與 Netflix 驗證有關/);
+  assert.match(mail.payload.body, /收到信件至取得結果：/);
+  assert.match(mail.payload.body, /排隊／等待重試：/);
+  assert.match(mail.payload.body, /本次程式處理：/);
+  assert.doesNotMatch(mail.payload.body, /candidate-count-0/);
+  store.notificationResult(mail.id, null);
+});
+
+test('success notification includes explicit timing details', async () => {
+  const item = job(); item.receivedAt = Date.now()-500;
+  store.enqueue(item);
+  const worker = createWorker({ store, state: {}, processJob: async () => ({
+    verified: true, verifiedAt: Date.now(),
+    notification: { subject: '自動腳本：已確認 Netflix 同戶裝置更新成功', body: `工作：${item.id}\n頁面已顯示更新成功。` },
+  }) });
+  await worker.wake(); await worker.stop();
+  const mail = store.nextNotification();
+  assert.equal(mail.id, item.id);
+  assert.match(mail.payload.body, /頁面已顯示更新成功/);
+  assert.match(mail.payload.body, /耗時：/);
+  assert.match(mail.payload.body, /結果時間：/);
+  const result = JSON.parse(store.getJob(item.id).result_json);
+  assert.ok(Number.isFinite(result.endToEndMs));
+  assert.ok(Number.isFinite(result.queueWaitMs));
+  assert.ok(Number.isFinite(result.processingMs));
+  store.notificationResult(mail.id, null);
+});
+
+test('error translations and timing formatter remain user-facing Traditional Chinese', () => {
+  assert.match(reasonZh('ambiguous-confirmation-buttons'), /多個確認按鈕/);
+  assert.match(errorZh(new Error('browser job timeout (30000ms)')), /超過允許時間/);
+  const timing = timingFor({ received_at: 1000 }, 1400, 1800, 1700);
+  const rendered = renderNotification({ kind: 'uncertain', error: new Error('timeout') },
+    { reason: 'outcome-uncertain-after-click' }, timing, { id: 'test', attempts: 1 });
+  assert.match(rendered.body, /錯誤原因：已開始確認操作/);
+  assert.match(rendered.body, /觸發錯誤：操作超過允許時間/);
+  assert.doesNotMatch(rendered.body, /^.*timeout.*$/m);
 });
 
 test('synthetic mail arrival -> durable queue -> real Playwright success stays below 5 seconds', async () => {

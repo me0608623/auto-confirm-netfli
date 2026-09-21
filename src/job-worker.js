@@ -2,6 +2,7 @@
 
 const { withDeadline } = require('./deadline');
 const { safeError } = require('./redaction');
+const { timingFor, renderNotification } = require('./result-message');
 
 function createWorker({ store, processJob, state, cancel = () => {}, onFailure = () => {}, timeoutMs = 30000 }) {
   let busy = false;
@@ -22,21 +23,29 @@ function createWorker({ store, processJob, state, cancel = () => {}, onFailure =
             onAction() { store.markAction(job.id); actionStarted = true; },
           }), timeoutMs, cancel, 'job');
           const { notification, ...result } = outcome;
-          result.processingMs = Date.now() - startedAt;
-          result.endToEndMs = (result.verifiedAt || Date.now()) - job.received_at;
+          const finishedAt = Date.now();
+          const timing = timingFor(job, startedAt, finishedAt, result.verifiedAt);
+          result.processingMs = timing.processingMs;
+          result.queueWaitMs = timing.queueWaitMs;
+          result.endToEndMs = timing.totalMs;
           result.within5s = result.verified === true && result.endToEndMs >= 0 && result.endToEndMs <= 5000;
-          store.settle(job.id, result, notification);
+          store.settle(job.id, result, renderNotification(notification, result, timing, job));
           state.lastResult = { id: job.id, ...result };
           console.log(`[job] ${job.id} status=${result.status || 'completed'} verified=${result.verified === true} elapsedMs=${result.endToEndMs} within5s=${result.within5s}`);
           if (result.status === 'needs_review') onFailure(new Error(result.reason), job);
         } catch (error) {
           const message = safeError(error);
-          if (actionStarted) store.settle(job.id, { status: 'needs_review', verified: false, reason: 'outcome-uncertain-after-click', error: message },
-            { subject: '自動腳本：已嘗試確認，結果尚未證實，需人工檢查', body: `工作：${job.id}\n${message}` });
+          const finishedAt = Date.now();
+          const timing = timingFor(job, startedAt, finishedAt);
+          if (actionStarted) {
+            const result = { status: 'needs_review', verified: false, reason: 'outcome-uncertain-after-click', error: message,
+              processingMs: timing.processingMs, queueWaitMs: timing.queueWaitMs, endToEndMs: timing.totalMs, within5s: false };
+            store.settle(job.id, result, renderNotification({ kind: 'uncertain', error }, result, timing, job));
+          }
           else {
             const failed = store.fail(job.id, message, error.needLogin ? 60000 : Math.min(30000, 1000 * 2 ** (job.attempts - 1)));
             if (failed.status === 'dead_letter') store.addNotification(job.id,
-              { subject: '自動腳本：驗證多次失敗，需人工處理', body: `工作：${job.id}\n${message}` });
+              renderNotification({ kind: 'failed', error }, { verified: false }, timing, job));
           }
           state.lastJobError = { id: job.id, message, at: new Date().toISOString() };
           onFailure(error, job);
